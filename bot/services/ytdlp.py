@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import shutil
+import re
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable
 
@@ -11,6 +12,7 @@ import yt_dlp
 from yt_dlp.utils import DownloadError as YtDownloadError
 
 from ..config import Config
+from .cookies import CookiePool
 from .media import DownloadError, MediaFile, kind_for, media_files_in
 
 log = logging.getLogger(__name__)
@@ -23,12 +25,12 @@ YOUTUBE_HEIGHTS = (144, 240, 360, 480, 720, 1080, 1440, 2160)
 
 def friendly_error(exc: Exception, platform: str) -> DownloadError:
     text = str(exc).lower()
-    if "sign in" in text or "login" in text or "cookies" in text or "private" in text \
+    if "sign in" in text or "login" in text or "cookies" in text \
             or "empty media response" in text or "not granting access" in text:
-        key = {"instagram": "err_ig_login", "youtube": "err_yt_login"}.get(platform, "err_login")
-    elif platform == "youtube" and ("403" in text or "forbidden" in text):
+        key = {"instagram": "err_ig_login", "youtube": "err_yt_login"}.get(platform.split("_")[0], "err_login")
+    elif platform.startswith("youtube") and ("403" in text or "forbidden" in text):
         key = "err_yt_blocked"
-    elif "unavailable" in text or "not available" in text or "404" in text or "removed" in text:
+    elif "private" in text or "unavailable" in text or "not available" in text or "404" in text or "removed" in text:
         key = "err_unavailable"
     elif "drm" in text:
         key = "err_drm"
@@ -58,13 +60,15 @@ class _Logger:
 
 
 class YtDlp:
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, cookies: CookiePool | None = None) -> None:
         self.config = config
+        self.cookies = cookies or CookiePool(config)
 
     # ---- options -----------------------------------------------------------
 
     def _opts(self, platform: str, workdir: Path | None = None,
-              progress: ProgressCallback | None = None) -> dict[str, Any]:
+              progress: ProgressCallback | None = None,
+              cookie: Path | None = None) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
@@ -81,22 +85,15 @@ class YtDlp:
         if workdir is not None:
             opts["outtmpl"] = str(workdir / "%(id).60B.%(ext)s")
             opts["paths"] = {"home": str(workdir), "temp": str(workdir)}
-        if self.config.proxy:
-            opts["proxy"] = self.config.proxy
-        if self.config.youtube_pot_url:
+        if proxy := self.config.proxy_for(platform):
+            opts["proxy"] = proxy
+        if platform.startswith("youtube") and self.config.youtube_pot_url:
             # bgutil PO-token provider: helps YouTube downloads from server IPs.
             opts["extractor_args"] = {
                 "youtubepot-bgutilhttp": {"base_url": [self.config.youtube_pot_url]},
             }
-        cookies = self.config.cookies_for(platform)
-        if cookies:
-            # yt-dlp writes cookies back on exit; use a private copy per job.
-            if workdir is not None:
-                private = workdir / "cookies.txt"
-                shutil.copyfile(cookies, private)
-                opts["cookiefile"] = str(private)
-            else:
-                opts["cookiefile"] = str(cookies)
+        if cookie:
+            opts["cookiefile"] = str(cookie)
         if progress is not None:
             opts["progress_hooks"] = [self._hook(progress)]
         return opts
@@ -115,24 +112,30 @@ class YtDlp:
 
     # ---- info --------------------------------------------------------------
 
-    def _extract_sync(self, url: str, platform: str, flat: bool) -> dict:
-        opts = self._opts(platform)
+    def _extract_sync(self, url: str, platform: str, flat: bool, cookie: Path | None, limit: int | None) -> dict:
+        opts = self._opts(platform, cookie=cookie)
         opts.pop("max_filesize")
         if flat:
             opts["extract_flat"] = "in_playlist"
             opts["noplaylist"] = False
+        if limit:
+            opts["playlistend"] = limit
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
             return ydl.sanitize_info(info)
 
-    async def extract(self, url: str, platform: str, *, flat: bool = False) -> dict:
-        try:
-            return await asyncio.to_thread(self._extract_sync, url, platform, flat)
-        except YtDownloadError as exc:
-            raise friendly_error(exc, platform) from exc
+    async def extract(self, url: str, platform: str, *, flat: bool = False,
+                      limit: int | None = None) -> dict:
+        async def run(cookie: Path | None) -> dict:
+            try:
+                return await asyncio.to_thread(self._extract_sync, url, platform, flat, cookie, limit)
+            except YtDownloadError as exc:
+                raise friendly_error(exc, platform) from exc
+
+        return await self.cookies.attempt(platform, run)
 
     @staticmethod
-    def youtube_qualities(info: dict) -> list[tuple[int, int | None]]:
+    def youtube_qualities(info: dict, *, include_hls: bool = False) -> list[tuple[int, int | None]]:
         """(height, estimated size in bytes) for each standard resolution available."""
         formats = info.get("formats") or []
         duration = info.get("duration") or 0
@@ -155,7 +158,8 @@ class YtDlp:
             candidates = [
                 f for f in formats
                 if f.get("vcodec") not in (None, "none") and f.get("height") == height
-                and f.get("protocol", "https").startswith("http")
+                and (f.get("protocol", "https").startswith("http") or
+                     (include_hls and f.get("protocol", "").startswith("m3u8")))
             ]
             if not candidates:
                 continue
@@ -185,12 +189,14 @@ class YtDlp:
     # ---- download ----------------------------------------------------------
 
     def _download_sync(self, url: str, platform: str, workdir: Path, *, audio: bool,
-                       height: int | None, progress: ProgressCallback | None) -> list[MediaFile]:
-        opts = self._opts(platform, workdir, progress)
+                       height: int | None, progress: ProgressCallback | None,
+                       cookie: Path | None, preserve_audio: bool) -> list[MediaFile]:
+        opts = self._opts(platform, workdir, progress, cookie)
         opts["writethumbnail"] = True
         thumb_pp = {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}
         if audio:
-            opts["format"] = "bestaudio/best"
+            opts["format"] = ("bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
+                              if preserve_audio else "bestaudio/best")
             opts["postprocessors"] = [
                 thumb_pp,
                 {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"},
@@ -208,6 +214,18 @@ class YtDlp:
             opts["postprocessors"] = [thumb_pp]
 
         with yt_dlp.YoutubeDL(opts) as ydl:
+            if audio and preserve_audio:
+                from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP
+
+                class KeepCompatibleAudio(FFmpegExtractAudioPP):
+                    def run(self, information):
+                        if Path(information["filepath"]).suffix.lower() in {".m4a", ".mp3"}:
+                            return [], information
+                        return super().run(information)
+
+                processors = ydl._pps["post_process"]
+                index = next(i for i, pp in enumerate(processors) if isinstance(pp, FFmpegExtractAudioPP))
+                processors[index] = KeepCompatibleAudio(ydl, preferredcodec="mp3", preferredquality="160")
             info = ydl.sanitize_info(ydl.extract_info(url, download=True))
 
         entries = info.get("entries") or [info]
@@ -251,19 +269,30 @@ class YtDlp:
 
     async def download(self, url: str, platform: str, workdir: Path, *, audio: bool = False,
                        height: int | None = None,
-                       progress: ProgressCallback | None = None) -> list[MediaFile]:
-        try:
-            return await asyncio.to_thread(
-                self._download_sync, url, platform, workdir,
-                audio=audio, height=height, progress=progress,
-            )
-        except YtDownloadError as exc:
-            raise friendly_error(exc, platform) from exc
+                       progress: ProgressCallback | None = None,
+                       preserve_audio: bool = False) -> list[MediaFile]:
+        async def run(cookie: Path | None) -> list[MediaFile]:
+            try:
+                task = asyncio.create_task(asyncio.to_thread(
+                    self._download_sync, url, platform, workdir,
+                    audio=audio, height=height, progress=progress, cookie=cookie, preserve_audio=preserve_audio,
+                ))
+                try:
+                    return await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    with suppress(Exception):
+                        await task
+                    raise
+            except YtDownloadError as exc:
+                raise friendly_error(exc, platform) from exc
+
+        return await self.cookies.attempt(platform, run)
 
     # ---- search (used for Spotify) ----------------------------------------
 
     async def search_songs(self, query: str, duration: int | None,
-                           site: str = "youtube", limit: int = 3) -> list[str]:
+                           site: str = "youtube", limit: int = 3, *,
+                           title: str = "", artist: str = "") -> list[str]:
         """Candidate URLs for a song on YouTube or SoundCloud, best first.
         Similar duration is preferred (this also skips 30-second previews)."""
         prefix = {"youtube": "ytsearch6", "soundcloud": "scsearch8"}[site]
@@ -280,10 +309,26 @@ class YtDlp:
             # SoundCloud results with a different length are rarely the right song.
             entries = close if site == "soundcloud" else close + [e for e in entries
                                                                   if e not in close]
+        if title and artist:
+            def words(value: str) -> set[str]:
+                return set(re.findall(r"[^\W_]+", value.casefold()))
+            title_tokens, artist_tokens = words(title), words(artist)
+            def match(entry: dict) -> tuple[int, int]:
+                name = words(entry.get("title") or "")
+                attribution = name | words(entry.get("uploader") or entry.get("channel") or "")
+                alternate = {"karaoke", "cover", "slowed", "nightcore", "instrumental", "remix", "live"}
+                return (len(title_tokens & name) * 2 + len(artist_tokens & attribution)
+                        - len((alternate & name) - title_tokens) * 3,
+                        -abs((entry.get("duration") or 0) - duration) if duration else 0)
+            entries = sorted((entry for entry in entries if (
+                len(title_tokens & words(entry.get("title") or "")) >= max(1, (len(title_tokens) + 1) // 2)
+                and (site != "soundcloud" or match(entry)[0] >= len(title_tokens) * 2 + 1)
+                and (not duration or not entry.get("duration") or abs(entry["duration"] - duration) <= 18)
+            )), key=match, reverse=True)
         urls = []
         for entry in entries[:limit]:
-            if site == "youtube":
-                urls.append(f"https://www.youtube.com/watch?v={entry['id']}")
-            elif entry.get("url"):
-                urls.append(entry["url"])
+            if site == "youtube" and (video := entry.get("id")):
+                urls.append(f"https://www.youtube.com/watch?v={video}")
+            elif site == "soundcloud" and (address := entry.get("url")) and address.startswith("https://soundcloud.com/"):
+                urls.append(address)
         return urls

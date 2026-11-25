@@ -222,8 +222,8 @@ case "\${1:-help}" in
   status)  if [[ \$INSTALL_MODE == docker ]]; then dc ps; else systemctl status $SERVICE --no-pager; fi ;;
   logs)    if [[ \$INSTALL_MODE == docker ]]; then dc logs -f --tail 100 bot; else journalctl -u $SERVICE -f -n 100; fi ;;
   update)
-    git pull --ff-only || true
-    if [[ \$INSTALL_MODE == docker ]]; then dc build --pull --no-cache bot && dc up -d
+    git pull --ff-only
+    if [[ \$INSTALL_MODE == docker ]]; then dc build --pull bot && dc up -d
     else .venv/bin/pip install -q -U -r requirements.txt yt-dlp gallery-dl && systemctl restart $SERVICE; fi
     echo "✔ ربات به‌روز شد." ;;
   config)  \${EDITOR:-nano} .env && "\$0" restart ;;
@@ -232,11 +232,50 @@ case "\${1:-help}" in
     read -r -p "ربات و همه داده‌هایش حذف شود؟ [y/N] " a; [[ \$a =~ ^[Yy] ]] || exit 0
     if [[ \$INSTALL_MODE == docker ]]; then dc down -v || true
     else systemctl disable --now $SERVICE || true; rm -f /etc/systemd/system/$SERVICE.service; fi
+    systemctl disable --now $SERVICE-updater.timer 2>/dev/null || true
+    rm -f /etc/systemd/system/$SERVICE-updater.{timer,service}
     cd / && rm -rf "$INSTALL_DIR" "$CLI" && echo "✔ حذف شد." ;;
   *) echo "dlbot {start|stop|restart|status|logs|update|config|run|uninstall}" ;;
 esac
 EOF
 chmod +x "$CLI"
+
+# The host timer is optional. It validates signed requests before running the
+# same fixed update command available to the server administrator.
+if command -v systemctl >/dev/null && [[ -d /run/systemd/system ]]; then
+    cat > "/etc/systemd/system/$SERVICE-updater.service" <<EOF
+[Unit]
+Description=Downloader Telegram update request
+
+[Service]
+Type=oneshot
+WorkingDirectory=$INSTALL_DIR
+ExecStart=/usr/bin/python3 "$INSTALL_DIR/bot/services/updates.py" "$INSTALL_DIR"
+TimeoutStartSec=21min
+EOF
+    cat > "/etc/systemd/system/$SERVICE-updater.timer" <<EOF
+[Unit]
+Description=Check for Downloader update requests
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=15s
+Unit=$SERVICE-updater.service
+
+[Install]
+WantedBy=timers.target
+EOF
+    systemctl daemon-reload
+    if [[ "${ENABLE_BOT_UPDATES:-0}" == 1 ]]; then
+        env_set ENABLE_BOT_UPDATES 1
+        systemctl enable --now "$SERVICE-updater.timer"
+        if [[ "$MODE" == docker ]]; then
+            docker compose $(compose_profiles) up -d bot
+        else
+            systemctl restart "$SERVICE"
+        fi
+    fi
+fi
 
 green "
 ✅ نصب کامل شد!

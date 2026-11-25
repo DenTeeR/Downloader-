@@ -9,9 +9,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ..config import Config
-from ..platforms import Platform, cache_key, spotify_parts
+from ..platforms import Platform, cache_key, canonical_social_post, spotify_parts
+from .cookies import CookiePool
 from .gallery import gallery_download
-from .media import DownloadError, MediaFile, finalize, tag_mp3
+from .media import DownloadError, MediaFile, finalize, tag_music
 from .spotify import SpotifyTrack, download_bytes, fetch_spotify
 from .ytdlp import ProgressCallback, YtDlp
 
@@ -30,6 +31,7 @@ class Job:
     audio: bool = False
     height: int | None = None
     spotify: SpotifyTrack | None = field(default=None, repr=False)
+    cookies_service: str | None = None
 
 
 @dataclass
@@ -37,13 +39,17 @@ class Plan:
     title: str | None
     jobs: list[Job]
     truncated_from: int | None = None  # original count when a list was cut
+    cover: str | None = None
 
 
 class Downloader:
     def __init__(self, config: Config) -> None:
         self.config = config
-        self.ytdlp = YtDlp(config)
+        self.cookies = CookiePool(config)
+        self.ytdlp = YtDlp(config, self.cookies)
         self.semaphore = asyncio.Semaphore(config.max_concurrent_downloads)
+        self.gallery_root = config.database_path.parent / "galleries"
+        self.gallery_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         config.download_dir.mkdir(parents=True, exist_ok=True)
 
     # ---- workdirs ----------------------------------------------------------
@@ -59,7 +65,7 @@ class Downloader:
 
     def cleanup_all(self) -> None:
         for child in self.config.download_dir.iterdir():
-            if child.is_dir():
+            if child.is_dir() and child != self.gallery_root:
                 shutil.rmtree(child, ignore_errors=True)
 
     # ---- planning ----------------------------------------------------------
@@ -70,22 +76,23 @@ class Downloader:
             return jobs[:limit], len(jobs)
         return jobs, None
 
-    async def plan(self, platform: Platform, url: str) -> Plan:
+    async def plan(self, platform: Platform, url: str, *, menu: bool = False) -> Plan:
         """Resolve a (non-YouTube) link into one or more jobs."""
         if platform is Platform.SPOTIFY:
             parts = spotify_parts(url)
             if not parts:
                 raise DownloadError("err_spotify_link")
-            collection = await fetch_spotify(*parts, proxy=self.config.proxy)
+            collection = await fetch_spotify(*parts, proxy=self.config.proxy_for("spotify"))
             jobs = [
                 Job(platform, f"https://open.spotify.com/track/{t.id}",
                     key=f"sp:track:{t.id}:mp3", audio=True, spotify=t)
                 for t in collection.tracks
             ]
-            jobs, total = self._limit(jobs)
-            self._number(jobs)
+            jobs, total = (jobs[:100], None) if menu else self._limit(jobs)
+            if not menu:
+                self._number(jobs)
             title = collection.title if collection.kind != "track" else None
-            return Plan(title, jobs, total)
+            return Plan(title, jobs, total, collection.cover)
 
         if platform is Platform.SOUNDCLOUD:
             info = await self.ytdlp.extract(url, platform.value, flat=True)
@@ -101,6 +108,11 @@ class Downloader:
                 self._number(jobs)
                 return Plan(info.get("title"), jobs, total)
             return Plan(None, [Job(platform, url, cache_key(platform, url, "mp3"), audio=True)])
+
+        if platform in {Platform.TIKTOK, Platform.TWITTER}:
+            url = canonical_social_post(platform, url)
+            if not url:
+                raise DownloadError("err_unsupported_link")
 
         if platform is Platform.INSTAGRAM:
             segments = [s for s in urlparse(url).path.split("/") if s]
@@ -122,29 +134,52 @@ class Downloader:
         if job.platform is Platform.SPOTIFY and job.spotify:
             files = await self._spotify(job.spotify, workdir, progress)
         elif job.platform is Platform.INSTAGRAM:
-            files = await self._gallery_first(job, workdir, progress)
+            if urlparse(job.url).path.startswith("/stories/"):
+                files = await self._gallery(job, workdir, limit=101)
+                if len(files) > 100:
+                    raise DownloadError("err_too_large_or_empty")
+            else:
+                files = await self._gallery_first(job, workdir, progress)
+        elif job.platform in {Platform.TIKTOK, Platform.TWITTER}:
+            files = await self._gallery(job, workdir, limit=35 if job.platform is Platform.TIKTOK else 20)
         elif job.platform is Platform.PINTEREST:
             if "/pin/" in job.url:
                 files = await self._ytdlp_first(job, workdir, progress)
             else:  # boards and sections
-                files = await gallery_download(
-                    self.config, job.url, job.platform.value, workdir,
+                files = await self._gallery(
+                    job, workdir,
                     limit=self.config.max_playlist_items,
                 )
         else:  # YouTube, SoundCloud
             files = await self.ytdlp.download(
-                job.url, job.platform.value, workdir,
+                job.url, job.cookies_service or job.platform.value, workdir,
                 audio=job.audio, height=job.height, progress=progress,
+                preserve_audio=self.config.music_keep_format and job.platform is Platform.SOUNDCLOUD,
             )
+        if job.platform in {Platform.TIKTOK, Platform.TWITTER} and any(
+            item.size > self.config.max_file_size for item in files
+        ):
+            raise DownloadError("err_too_large_or_empty")
         return await finalize(files)
+
+    async def _gallery(self, job: Job, workdir: Path, *, limit: int) -> list[MediaFile]:
+        async def run(cookie: Path | None) -> list[MediaFile]:
+            shutil.rmtree(workdir / "gallery", ignore_errors=True)
+            return await gallery_download(self.config, job.url, job.platform.value, workdir,
+                                          limit=limit, cookie=cookie)
+
+        service = job.cookies_service or job.platform.value
+        if urlparse(job.url).path.startswith("/stories/") and job.platform is Platform.INSTAGRAM:
+            service = "instagram_stories" if self.cookies.paths("instagram_stories") else service
+        return await self.cookies.attempt(service, run)
 
     async def _gallery_first(self, job: Job, workdir: Path,
                              progress: ProgressCallback | None) -> list[MediaFile]:
         """Instagram: gallery-dl handles carousels of photos and videos."""
         try:
             # A carousel holds up to 20 items and is still a single post.
-            return await gallery_download(
-                self.config, job.url, job.platform.value, workdir,
+            return await self._gallery(
+                job, workdir,
                 limit=max(20, self.config.max_playlist_items),
             )
         except DownloadError as first:
@@ -161,14 +196,14 @@ class Downloader:
             return await self.ytdlp.download(job.url, job.platform.value, workdir,
                                              progress=progress)
         except DownloadError:
-            return await gallery_download(self.config, job.url, job.platform.value, workdir,
+            return await self._gallery(job, workdir,
                                           limit=self.config.max_playlist_items)
 
     async def _spotify(self, track: SpotifyTrack, workdir: Path,
                        progress: ProgressCallback | None) -> list[MediaFile]:
-        if not track.cover_url:  # playlist entries: look up the track page for its cover
+        if track.id and not track.cover_url:  # playlist entries: look up the track page for its cover
             try:
-                full = await fetch_spotify("track", track.id, proxy=self.config.proxy)
+                full = await fetch_spotify("track", track.id, proxy=self.config.proxy_for("spotify"))
                 track.cover_url = full.tracks[0].cover_url
             except DownloadError:
                 pass
@@ -176,10 +211,12 @@ class Downloader:
         files: list[MediaFile] = []
         error: DownloadError | None = None
         for site in ("youtube", "soundcloud"):  # SoundCloud if YouTube is blocked/missing
-            for source in await self.ytdlp.search_songs(track.search_query, track.duration, site):
+            for source in await self.ytdlp.search_songs(track.search_query, track.duration, site,
+                                                        title=track.title, artist=track.artists):
                 try:
                     files = await self.ytdlp.download(source, site, workdir, audio=True,
-                                                      progress=progress)
+                                                      progress=progress,
+                                                      preserve_audio=self.config.music_keep_format)
                     break
                 except DownloadError as exc:
                     error = error or exc
@@ -189,16 +226,16 @@ class Downloader:
             raise error or DownloadError("err_song_not_found", title=track.title)
         media = files[0]
 
-        cover = await download_bytes(track.cover_url, self.config.proxy) if track.cover_url else None
+        cover = await download_bytes(track.cover_url, self.config.proxy_for("spotify")) if track.cover_url else None
         if cover:
             cover_path = workdir / "spotify_cover.jpg"
             cover_path.write_bytes(cover)
             media.thumbnail = cover_path
-        await asyncio.to_thread(tag_mp3, media.path, title=track.title, artist=track.artists,
+        await asyncio.to_thread(tag_music, media.path, title=track.title, artist=track.artists,
                                 album=track.album, cover=cover)
         # Give the file a readable name, as shown in Telegram's music player.
         safe = "".join(c for c in f"{track.artists} - {track.title}" if c not in '\\/:*?"<>|')
-        named = media.path.with_name(f"{safe[:120]}.mp3")
+        named = media.path.with_name(f"{safe[:120]}{media.path.suffix}")
         media.path = media.path.rename(named)
         media.title, media.performer, media.duration = track.title, track.artists, \
             track.duration or media.duration

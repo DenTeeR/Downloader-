@@ -6,6 +6,7 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message
 
 from ..config import Config
+from ..database import Database
 from ..middlewares import ForceJoinMiddleware
 from ..ui import Design
 from ..ui.menus import help_keyboard, page_keyboard, start_keyboard
@@ -21,7 +22,9 @@ def _help_params(config: Config) -> dict[str, str]:
 
 
 @router.message(CommandStart())
-async def cmd_start(message: Message, bot: Bot, design: Design, bot_username: str) -> None:
+async def cmd_start(message: Message, bot: Bot, design: Design, bot_username: str, db: Database) -> None:
+    if message.chat.type == "private" and message.from_user and message.from_user.username:
+        await db.remember_private_user(message.from_user.id, message.from_user.username)
     name = message.from_user.first_name if message.from_user else ""
     await send_screen(bot, message.chat.id, design, "start",
                       keyboard=start_keyboard(design, bot_username), name=name, bot=bot_username)
@@ -62,7 +65,9 @@ async def noop(callback: CallbackQuery) -> None:
 @router.callback_query(F.data == "check_join")
 async def check_join(callback: CallbackQuery, bot: Bot, design: Design,
                      force_join: ForceJoinMiddleware) -> None:
-    if await force_join.is_member(bot, callback.from_user.id, use_cache=False):
+    group = (callback.message.chat.id if isinstance(callback.message, Message)
+             and callback.message.chat.type in {"group", "supergroup"} else None)
+    if await force_join.is_member(bot, callback.from_user.id, use_cache=False, group=group):
         await callback.answer("✅")
         if isinstance(callback.message, Message):
             await edit_screen(callback.message, design, "join_ok", sticker=True)

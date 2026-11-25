@@ -9,6 +9,8 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .config import Config
+from .database import Database
+from .services.cookies import CookiePool
 
 log = logging.getLogger(__name__)
 
@@ -18,14 +20,17 @@ NAMES = {"instagram": "اینستاگرام", "youtube": "یوتیوب"}
 _last_alert: dict[str, float] = {}
 
 
-async def maybe_alert_cookies(bot: Bot, config: Config, error_key: str) -> None:
+async def maybe_alert_cookies(bot: Bot, config: Config, error_key: str, db: Database | None = None) -> None:
     platform = COOKIE_ERRORS.get(error_key)
-    if not platform or not config.admin_ids:
+    if not platform or (db and await db.get_setting("cookies:alerts") == "off"):
+        return
+    admins = await db.admin_ids(config) if db else config.admin_ids
+    if not admins:
         return
     if time.monotonic() - _last_alert.get(platform, -1e9) < 3600:
         return
     _last_alert[platform] = time.monotonic()
-    has = config.cookies_for(platform) is not None
+    has = bool(CookiePool(config).paths(platform))
     name = NAMES[platform]
     text = (
         f"🔔 <b>هشدار {name}</b>\n\n"
@@ -37,7 +42,7 @@ async def maybe_alert_cookies(bot: Bot, config: Config, error_key: str) -> None:
         InlineKeyboardButton(text=f"🍪 ارسال کوکی {name}", callback_data=f"ck|up|{platform}",
                              style="success"),
     ], [InlineKeyboardButton(text="❓ آموزش", callback_data="ck|help")]])
-    for admin_id in config.admin_ids:
+    for admin_id in admins:
         try:
             await bot.send_message(admin_id, text, reply_markup=markup)
         except TelegramAPIError as exc:

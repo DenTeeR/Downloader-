@@ -6,6 +6,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .config import Config
+
 import aiosqlite
 
 SCHEMA = """
@@ -29,6 +31,51 @@ CREATE INDEX IF NOT EXISTS idx_downloads_created ON downloads(created_at);
 CREATE TABLE IF NOT EXISTS settings (
     key         TEXT PRIMARY KEY,
     value       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS administrators (
+    user_id     INTEGER PRIMARY KEY,
+    granted_by  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS private_users (
+    user_id     INTEGER PRIMARY KEY,
+    username    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS subscriptions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner       INTEGER NOT NULL,
+    chat        INTEGER NOT NULL,
+    thread      INTEGER NOT NULL DEFAULT 0,
+    service     TEXT NOT NULL,
+    account     TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    paused      INTEGER NOT NULL DEFAULT 0,
+    seen        TEXT NOT NULL DEFAULT '',
+    next_check  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (owner,chat,thread,service,account)
+);
+CREATE TABLE IF NOT EXISTS timings (
+    id          INTEGER PRIMARY KEY,
+    platform    TEXT NOT NULL,
+    bytes       INTEGER NOT NULL,
+    prep        REAL NOT NULL,
+    upload      REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS timed_deletes (
+    chat        INTEGER NOT NULL,
+    message     INTEGER NOT NULL,
+    expires     REAL NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (chat, message)
+);
+CREATE TABLE IF NOT EXISTS shares (
+    token       TEXT PRIMARY KEY,
+    file_id     TEXT NOT NULL,
+    expires     REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS galleries (
+    token       TEXT PRIMARY KEY,
+    state       TEXT NOT NULL,
+    expires     REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS cache (
     key         TEXT PRIMARY KEY,
@@ -159,4 +206,94 @@ class Database:
         await self.db.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value)
         )
+        await self.db.commit()
+
+    async def gallery_set(self, token: str, state: dict, expires: float) -> None:
+        await self.db.execute("INSERT OR REPLACE INTO galleries VALUES (?, ?, ?)",
+                              (token, json.dumps(state, ensure_ascii=False), expires))
+        await self.db.commit()
+
+    async def gallery_get(self, token: str) -> tuple[dict, float] | None:
+        async with self.db.execute("SELECT state, expires FROM galleries WHERE token=?",
+                                   (token,)) as cursor:
+            row = await cursor.fetchone()
+        return (json.loads(row[0]), row[1]) if row else None
+
+    async def prune_galleries(self, now: float) -> list[str]:
+        async with self.db.execute("DELETE FROM galleries WHERE expires <= ? RETURNING token",
+                                   (now,)) as cursor:
+            tokens = [row[0] for row in await cursor.fetchall()]
+        await self.db.commit()
+        return tokens
+
+    async def admin_ids(self, config: Config) -> set[int]:
+        async with self.db.execute("SELECT user_id, granted_by FROM administrators") as cursor:
+            pending = dict(await cursor.fetchall())
+        allowed = set(config.admin_ids)
+        while pending:
+            new = {user_id for user_id, source in pending.items() if source in allowed}
+            if not new:
+                break
+            allowed.update(new)
+            for user_id in new:
+                del pending[user_id]
+        return allowed
+
+    async def is_admin(self, user_id: int, config: Config) -> bool:
+        return user_id in config.admin_ids or user_id in await self.admin_ids(config)
+
+    async def remember_private_user(self, user_id: int, username: str) -> None:
+        await self.db.execute("INSERT OR REPLACE INTO private_users VALUES (?, ?)",
+                              (user_id, username.casefold()))
+        await self.db.commit()
+
+    async def private_users_for(self, username: str) -> list[int]:
+        async with self.db.execute("SELECT user_id FROM private_users WHERE username=? LIMIT 10",
+                                   (username.casefold(),)) as cursor:
+            return [row[0] for row in await cursor.fetchall()]
+
+    async def grant_admin(self, user_id: int, granted_by: int) -> None:
+        await self.db.execute("INSERT OR REPLACE INTO administrators VALUES (?, ?)", (user_id, granted_by))
+        await self.db.commit()
+
+    async def revoke_admin(self, user_id: int) -> None:
+        await self.db.execute("DELETE FROM administrators WHERE user_id=?", (user_id,))
+        await self.db.commit()
+
+    async def record_speed(self, platform: str, size: int, preparation: float, upload: float) -> None:
+        if size < 512 * 1024:
+            return
+        await self.db.execute("INSERT INTO timings (platform, bytes, prep, upload) VALUES (?,?,?,?)",
+                              (platform, size, preparation, upload))
+        await self.db.execute(
+            "DELETE FROM timings WHERE platform=? AND id NOT IN "
+            "(SELECT id FROM timings WHERE platform=? ORDER BY id DESC LIMIT 10)", (platform, platform)
+        )
+        await self.db.commit()
+
+    async def speed_samples(self) -> list:
+        async with self.db.execute(
+            "SELECT platform, bytes, prep, upload FROM timings ORDER BY id DESC LIMIT 25"
+        ) as cursor:
+            return await cursor.fetchall()
+
+    async def save_share(self, token: str, file_id: str, expires: float) -> None:
+        await self.db.execute("INSERT INTO shares VALUES (?, ?, ?)", (token, file_id, expires))
+        await self.db.commit()
+
+    async def read_share(self, token: str, now: float) -> str | None:
+        if len(token) != 16:
+            return None
+        async with self.db.execute("SELECT file_id FROM shares WHERE token=? AND expires>?",
+                                   (token, now)) as cursor:
+            row = await cursor.fetchone()
+        return row[0] if row else None
+
+    async def prune_shares(self, now: float) -> None:
+        await self.db.execute("DELETE FROM shares WHERE expires<=?", (now,))
+        await self.db.commit()
+
+    async def schedule_delete(self, chat: int, message: int, expires: float) -> None:
+        await self.db.execute("INSERT OR IGNORE INTO timed_deletes (chat,message,expires) VALUES (?, ?, ?)",
+                              (chat, message, expires))
         await self.db.commit()

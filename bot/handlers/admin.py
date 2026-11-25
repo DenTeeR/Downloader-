@@ -3,18 +3,22 @@ The design studio and the cookie manager live in design.py / cookies.py."""
 from __future__ import annotations
 
 import asyncio
+import re
 import logging
 
 from aiogram import BaseMiddleware, Bot, F, Router
+from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import BotCommandScopeChat, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from ..commands import set_commands
 from ..config import Config
 from ..database import Database
 from ..platforms import PLATFORM_LABELS, Platform
+from ..ui import Design
 from ..utils import fa
 
 log = logging.getLogger(__name__)
@@ -27,7 +31,9 @@ class AdminOnly(BaseMiddleware):
     async def __call__(self, handler, event, data):  # type: ignore[override]
         user = data.get("event_from_user")
         config: Config = data["config"]
-        if user is None or user.id not in config.admin_ids:
+        chat = data.get("event_chat")
+        db: Database = data["db"]
+        if user is None or chat is None or chat.type != ChatType.PRIVATE or not await db.is_admin(user.id, config):
             return None
         return await handler(event, data)
 
@@ -54,7 +60,9 @@ def panel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [button("📊 آمار", "admin|stats"), button("📢 ارسال همگانی", "admin|broadcast")],
         [button("🎨 طراحی ربات (متن، استیکر، دکمه)", "ds|home", "primary")],
-        [button("🍪 کوکی‌ها (اینستاگرام / یوتیوب)", "ck|home", "success")],
+        [button("⚙️ قابلیت‌ها", "ft|home"), button("🩺 وضعیت", "health|overview")],
+        [button("💾 بکاپ دیتابیس", "backup|home"), button("👥 مدیران", "admins|home")],
+        [button("🍪 کوکی‌های سرویس‌ها", "ck|home", "success")],
     ])
 
 
@@ -73,9 +81,13 @@ STATS_TEXT = (
 
 
 @router.message(Command("admin"))
-async def cmd_admin(message: Message, state: FSMContext) -> None:
+async def cmd_admin(message: Message, state: FSMContext, bot: Bot, design: Design) -> None:
     await state.clear()
     await message.answer(PANEL_TEXT, reply_markup=panel_keyboard())
+    try:
+        await set_commands(bot, design, message.chat.id)
+    except TelegramAPIError:
+        log.info("Could not register the private administrator command menu")
 
 
 @router.callback_query(F.data == "admin|home")
@@ -170,3 +182,53 @@ async def ban_user(message: Message, command: CommandObject, db: Database) -> No
         await message.answer("❌ کاربری با این شناسه پیدا نشد.")
         return
     await message.answer(f"✅ کاربر <code>{user_id}</code> {'مسدود' if banned else 'آزاد'} شد.")
+
+
+@router.message(Command("addadmin", "deladmin"))
+async def manage_administrator(message: Message, command: CommandObject, bot: Bot,
+                               config: Config, db: Database) -> None:
+    username = (command.args or "").strip().removeprefix("@")
+    if not re.fullmatch(r"[a-zA-Z0-9_]{3,32}", username):
+        await message.answer(f"نمونه <code>/{command.command} @username</code>")
+        return
+    owner = message.from_user.id
+    allowed = await db.admin_ids(config)
+    for user_id in await db.private_users_for(username):
+        try:
+            chat = await bot.get_chat(user_id)
+        except TelegramAPIError:
+            continue
+        if chat.type != ChatType.PRIVATE or (chat.username or "").casefold() != username.casefold():
+            continue
+        if command.command == "deladmin":
+            if owner not in config.admin_ids:
+                await message.answer("حذف مدیر در اختیار مدیر اصلی ربات است.")
+                return
+            if user_id in config.admin_ids:
+                await message.answer("شناسهٔ مدیر اصلی در تنظیمات سرور ثبت شده است.")
+                return
+            await db.revoke_admin(user_id)
+            try:
+                await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=user_id))
+            except TelegramAPIError:
+                pass
+            await message.answer("دسترسی مدیر حذف شد.")
+        elif user_id in allowed:
+            await message.answer("این حساب همین حالا مدیر است.")
+        else:
+            await db.grant_admin(user_id, owner)
+            await message.answer("دسترسی مدیر ثبت شد.")
+        return
+    await message.answer("از این کاربر بخواهید در پی‌وی ربات /start را بزند.")
+
+
+@router.callback_query(F.data == "admins|home")
+async def admins_panel(callback: CallbackQuery, config: Config, db: Database) -> None:
+    await callback.answer()
+    if isinstance(callback.message, Message):
+        allowed = await db.admin_ids(config)
+        ids = "\n".join(f"<code>{user_id}</code>" for user_id in sorted(allowed))
+        await callback.message.edit_text("👥 <b>مدیران ربات</b>\n" + ids +
+                                         "\n\n<code>/addadmin @username</code>\n"
+                                         "<code>/deladmin @username</code>",
+                                         reply_markup=panel_keyboard())

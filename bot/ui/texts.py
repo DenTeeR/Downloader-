@@ -2,6 +2,9 @@
 (/admin → 🎨 طراحی) with formatting, premium emoji and a sticker."""
 from __future__ import annotations
 
+from dataclasses import replace
+
+from ..platforms import ADULT_PLATFORMS, PLATFORM_LABELS, Platform
 from .specs import TextSpec
 
 CATEGORIES = {
@@ -11,6 +14,7 @@ CATEGORIES = {
     "youtube": "▶️ یوتیوب",
     "errors": "❌ خطاها",
     "commands": "⌨️ منوی دستورات",
+    "music": "🎵 موسیقی",
 }
 
 _SIZE = {"size": "25.3 MB", "limit": "50.0 MB"}
@@ -27,7 +31,7 @@ _SPECS = [
             "📥 <b>پلتفرم‌های پشتیبانی شده:</b>\n"
             "▫️ <b>اینستاگرام</b> — پست، ریلز، کاروسل، استوری\n"
             "▫️ <b>یوتیوب</b> — ویدیو و شورتس با انتخاب کیفیت، یا فقط صدا (MP3)\n"
-            "▫️ <b>پینترست</b> — عکس و ویدیو\n"
+            "▫️ <b>پینترست، تیک‌تاک و X</b> — عکس و ویدیو\n"
             "▫️ <b>اسپاتیفای</b> — آهنگ، آلبوم و پلی‌لیست (MP3 با کاور)\n"
             "▫️ <b>ساندکلود</b> — آهنگ و پلی‌لیست (MP3)\n\n"
             "🔗 همین الان یه لینک بفرست!"
@@ -55,7 +59,7 @@ _SPECS = [
              default="🔗 لطفا یک لینک بفرستید. برای راهنما /help را بزنید."),
     TextSpec("unsupported", "لینک پشتیبانی‌نشده", category="general", default=(
         "❌ این لینک پشتیبانی نمی‌شود.\n\n"
-        "فقط لینک‌های <b>اینستاگرام، یوتیوب، پینترست، اسپاتیفای و ساندکلود</b> را بفرستید."
+        "فقط لینک‌های <b>اینستاگرام، یوتیوب، پینترست، تیک‌تاک، X، اسپاتیفای و ساندکلود</b> را بفرستید."
     )),
     TextSpec("busy", "دانلود قبلی در جریان است", category="general",
              default="⏳ یک دانلود دیگر برای شما در حال انجام است. لطفا تا پایان آن صبر کنید."),
@@ -169,6 +173,7 @@ _SPECS = [
              default="❌ این محتوا در دسترس نیست یا حذف شده است."),
     TextSpec("err_unsupported_link", "نوع لینک پشتیبانی نمی‌شود", category="errors",
              default="❌ این نوع لینک پشتیبانی نمی‌شود."),
+    TextSpec("err_article", "ساخت مقاله", "❌ انتشار مقاله انجام نشد.", "errors"),
     TextSpec("err_no_media", "فایلی پیدا نشد", category="errors",
              default="❌ فایلی برای دانلود در این لینک پیدا نشد."),
     TextSpec("err_drm", "محتوای DRM", category="errors",
@@ -192,3 +197,119 @@ _SPECS = [
 ]
 
 TEXTS: dict[str, TextSpec] = {spec.key: spec for spec in _SPECS}
+
+
+GALLERY_PLATFORMS = (Platform.INSTAGRAM, Platform.PINTEREST, Platform.TIKTOK, Platform.TWITTER)
+for platform in (*GALLERY_PLATFORMS, Platform.SPOTIFY, Platform.SOUNDCLOUD, Platform.YOUTUBE):
+    service = platform.value
+    CATEGORIES.setdefault(service, PLATFORM_LABELS[platform])
+    for key in ("checking", "queued", "downloading", "uploading", "from_cache", "err_download",
+                "err_login", "err_no_media", "err_unavailable", "err_unsupported_link",
+                "media_caption", "media_caption_notitle"):
+        name = f"{service}_{key}"
+        TEXTS[name] = replace(TEXTS[key], key=name, category=service)
+
+for platform in (*GALLERY_PLATFORMS, Platform.YOUTUBE):
+    service = platform.value
+    for base, title, default, samples in (
+        ("description", "کپشن توضیحات پست", "<b>{title}</b>\n{description}", {
+            "title": "عنوان", "description": "متن پست", "bot": "MyBot"}),
+        ("published", "آماده شدن مقاله", "📄 مقالهٔ پست آماده است.", {}),
+        ("publishing", "ساخت مقاله", "📄 در حال ساخت مقالهٔ پست…", {}),
+        ("page_expired", "اسلاید منقضی شده", "این نمایش منقضی شده. لینک را دوباره بفرستید.", {}),
+    ):
+        key = f"{service}_{base}"
+        TEXTS[key] = TextSpec(key, title, default, service, tuple(samples), sample=samples,
+                              plain=base == "page_expired")
+
+
+for key, title, default in (
+    ("music_usage", "راهنمای جست‌وجوی آهنگ", "🔎 نام آهنگ را بنویسید. نمونه <code>/music خواننده - آهنگ</code>"),
+    ("spotify_usage", "راهنمای جست‌وجوی هنرمند", "🔎 نام هنرمند را بنویسید. نمونه <code>/spotify نام هنرمند</code>"),
+    ("music_search", "جست‌وجوی موسیقی", "🔎 در حال جست‌وجوی موسیقی…"),
+    ("music_empty", "جست‌وجوی بی‌نتیجه", "آهنگی پیدا نشد. املای دیگری را امتحان کنید."),
+    ("cmd_music", "توضیح دستور /music", "جست‌وجوی آهنگ"),
+    ("cmd_spotify", "توضیح دستور /spotify", "جست‌وجوی هنرمند"),
+):
+    TEXTS[key] = TextSpec(key, title, default, "music", plain=key.startswith("cmd_"))
+TEXTS["music_menu"] = TextSpec("music_menu", "فهرست آهنگ‌ها",
+                              "🎵 <b>{title}</b>\nصفحهٔ {page} از {pages}",
+                              "music", ("title", "page", "pages"),
+                              sample={"title": "آلبوم", "page": "۱", "pages": "۳"})
+
+TEXTS["youtube_post_text"] = TextSpec("youtube_post_text", "پست متنی یوتیوب",
+                                    "{text}", "youtube", ("text",), sample={"text": "متن پست"})
+TEXTS["youtube_posts_disabled"] = TextSpec("youtube_posts_disabled", "پست یوتیوب خاموش است",
+                                         "دریافت پست‌های یوتیوب خاموش است.", "youtube")
+
+TEXTS["insta_usage"] = TextSpec("insta_usage", "راهنمای استوری",
+                               "نام کاربری اینستاگرام را بنویسید. نمونه <code>/insta USERNAME</code>",
+                               "instagram")
+TEXTS["cmd_insta"] = TextSpec("cmd_insta", "توضیح دستور /insta", "استوری اینستاگرام",
+                             "commands", plain=True)
+
+
+CATEGORIES["checkers"] = "👁 چکرها"
+for key, title, default in (
+    ("check_help", "راهنمای چکر", "👁 <b>چکرها</b>\n<code>/insta_checker USERNAME</code>\n"
+                                "<code>/youtube_checker @CHANNEL videos</code>\n"
+                                "برای یوتیوب: videos، shorts، posts یا all"),
+    ("check_disabled", "چکر خاموش است", "چکرها خاموش‌اند."),
+    ("check_limit", "سقف چکرها", "به سقف حساب‌های ثبت‌شده رسیده‌اید."),
+    ("check_added", "ثبت حساب", "✅ حساب <b>{name}</b> ثبت شد. اولین بررسی فقط موارد موجود را ثبت می‌کند."),
+    ("check_new", "محتوای تازه", "🆕 <b>{name}</b> محتوای تازه منتشر کرد.\n{url}"),
+):
+    placeholders = tuple(name for name in ("name", "url") if "{" + name + "}" in default)
+    TEXTS[key] = TextSpec(key, title, default, "checkers", placeholders,
+                          sample={key: value for key, value in {"name": "account", "url": "https://www.youtube.com/"}.items()
+                                  if key in placeholders})
+
+
+CATEGORIES["radio"] = "📻 رادیو"
+for key, title, default in (
+    ("radio_setup", "رادیو تنظیم نشده", "برای این گفت‌وگو هنوز نشانی RTMP تنظیم نشده است."),
+    ("radio_usage", "افزودن آهنگ", "برای افزودن به صف، <code>/radio_add LINK</code> را بفرستید."),
+    ("radio_full", "صف رادیو پر است", "صف رادیو ظرفیت بیشتری ندارد."),
+    ("radio_error", "خطای پخش رادیو", "ارتباط پخش برقرار نشد یا قطع شد."),
+):
+    TEXTS[key] = TextSpec(key, title, default, "radio")
+TEXTS["radio_panel"] = TextSpec(
+    "radio_panel", "پنل رادیو", "📻 <b>رادیو</b>\n🎵 {current}\n⏱ {elapsed} · در صف {count}",
+    "radio", ("current", "elapsed", "count"),
+    sample={"current": "آهنگ", "elapsed": "1:20", "count": "۲"},
+)
+
+TEXTS["music_share"] = TextSpec("music_share", "دکمهٔ اشتراک‌گذاری", "📤 اشتراک‌گذاری", "music", plain=True)
+TEXTS["music_audio_caption"] = TextSpec(
+    "music_audio_caption", "کپشن آهنگ", "🎧 <b>{artist} — {title}</b>\n\n<blockquote>⏱ {duration}</blockquote>",
+    "music", ("artist", "title", "duration"), sample={"artist": "خواننده", "title": "آهنگ", "duration": "4:27"},
+)
+TEXTS["err_groups_disabled"] = TextSpec("err_groups_disabled", "دانلود گروه خاموش شد",
+                                       "دانلود در گروه‌ها خاموش است.", "general")
+
+
+for platform in ADULT_PLATFORMS:
+    CATEGORIES[platform.value] = "🔞 " + PLATFORM_LABELS[platform]
+    for base in ("yt_menu", "yt_chosen", "media_caption", "media_caption_notitle", "checking",
+                 "downloading", "uploading", "err_login", "err_no_media", "err_download"):
+        key = f"{platform.value}_{base}"
+        TEXTS[key] = replace(TEXTS[base], key=key, category=platform.value)
+
+TEXTS["adult_delete_notice"] = TextSpec(
+    "adult_delete_notice", "اعلان حذف فایل ۱۸+", "<blockquote>این فایل بعد از {time} ثانیه حذف می‌شود.</blockquote>",
+    "general", ("time",), sample={"time": "۱۰"},
+)
+TEXTS["adult_delete_failed"] = TextSpec("adult_delete_failed", "حذف لینک ۱۸+ ناموفق",
+                                       "برای ادامه باید ربات اجازهٔ حذف لینک را داشته باشد.", "general")
+
+TEXTS["radio_private_usage"] = TextSpec(
+    "radio_private_usage", "مدیریت رادیو در پی‌وی",
+    "شناسهٔ مقصد را هم وارد کنید.\n<code>/radio -1001234567890</code>\n"
+    "<code>/radio_add -1001234567890 LINK</code>", "radio",
+)
+
+TEXTS["cmd_checker"] = TextSpec("cmd_checker", "توضیح دستور /checker", "چکر حساب‌ها", "commands", plain=True)
+TEXTS["cmd_download"] = TextSpec("cmd_download", "توضیح دستور /download", "دانلود لینک", "commands", plain=True)
+
+TEXTS["music_stopped"] = TextSpec("music_stopped", "توقف دریافت دسته‌ای",
+                                 "⏹ دریافت متوقف شد. می‌توانید از منوی موسیقی ادامه دهید.", "music")

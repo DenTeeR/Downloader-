@@ -9,23 +9,27 @@ import html
 import io
 import time
 
+from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError
+
 from aiogram import Bot, F
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
 
-from ..config import Config
-from ..services.cookies import CookieError, parse_cookies
+from ..services.cookies import MAX_ARCHIVE_BYTES, CookieError, CookiePool, cookie_documents, parse_cookies
+from ..services.downloader import Downloader
+from ..utils import TTLStore
 from .admin import admin_router, button
 from .design import show
 
 router = admin_router("cookies")
 
 PLATFORMS = {"instagram": "📸 اینستاگرام", "youtube": "▶️ یوتیوب",
-             "pinterest": "📌 پینترست", "soundcloud": "☁️ ساندکلود"}
-NEEDED = {"instagram": "تقریبا همیشه لازم است", "youtube": "اگر یوتیوب خطا داد لازم است",
-          "pinterest": "معمولا لازم نیست", "soundcloud": "معمولا لازم نیست"}
-
+             "pinterest": "📌 پینترست", "soundcloud": "☁️ ساندکلود",
+             "tiktok": "🎵 تیک‌تاک", "twitter": "𝕏 X",
+             "instagram_stories": "📲 استوری اینستاگرام",
+             "instagram_checker": "👁 چکر اینستاگرام", "youtube_checker": "👁 چکر یوتیوب"}
 GUIDE = (
     "❓ <b>آموزش تهیه کوکی (فقط چند دقیقه)</b>\n\n"
     "کوکی یعنی «ورود به حساب». ربات با آن مثل یک کاربر واردشده دانلود می‌کند.\n"
@@ -51,84 +55,134 @@ class CookieForm(StatesGroup):
     upload = State()
 
 
-def status_view(config: Config) -> tuple[str, InlineKeyboardMarkup]:
-    lines = ["🍪 <b>کوکی‌ها</b>\n",
-             "برای دانلود از اینستاگرام (و گاهی یوتیوب) ربات باید با یک حساب وارد شود.\n"]
-    rows = []
-    for platform, name in PLATFORMS.items():
-        path = config.cookies_for(platform)
-        if path:
-            age = int((time.time() - path.stat().st_mtime) / 86400)
-            state = f"✅ تنظیم شده ({age} روز پیش)"
-        else:
-            state = "➖ ندارد"
-        lines.append(f"{name}: {state}\n   <i>{NEEDED[platform]}</i>")
-        row = [button(f"📤 ارسال کوکی {name.split(' ', 1)[1]}", f"ck|up|{platform}",
-                      "success" if platform in ("instagram", "youtube") else None)]
-        if path:
-            row.append(button("🗑", f"ck|del|{platform}", "danger"))
-        rows.append(row)
-    rows.append([button("❓ آموزش تهیه کوکی", "ck|help", "primary")])
+# Short-lived references bind destructive actions to the exact file shown.
+cookie_refs = TTLStore(ttl=600)
+cookie_confirmations = TTLStore(ttl=120)
+
+
+def status_view(pool: CookiePool) -> tuple[str, InlineKeyboardMarkup]:
+    rows = [
+        [button(f"{name} ({len(pool.paths(platform))})", f"ck|list|{platform}")]
+        for platform, name in PLATFORMS.items()
+    ]
+    mode = "فقط در صورت نیاز" if pool.fallback_only() else "همیشه با کوکی"
+    rows.append([button(f"🔁 {mode}", "ck|mode", "primary")])
+    rows.append([button("🩺 وضعیت و هشدار", "cookiehealth|home"),
+                 button("❓ آموزش تهیه کوکی", "ck|help", "primary")])
     rows.append([button("🔙 بازگشت", "admin|home")])
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+    return "🍪 <b>کوکی‌های سرویس‌ها</b>", InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def platform_view(pool: CookiePool, platform: str, owner: int):
+    rows = [[button("📤 افزودن کوکی", f"ck|up|{platform}", "success")]]
+    now = time.monotonic()
+    for index, path in enumerate(pool.paths(platform), 1):
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        token = cookie_refs.put((owner, platform, path, info.st_ino, info.st_mtime_ns))
+        label = "خطای اخیر" if pool.rejected.get(path, 0) > now else "ذخیره‌شده"
+        rows.append([button(f"📄 {index} · {label}", f"ck|get|{token}"),
+                     button("🗑 حذف", f"ck|ask|{token}", "danger")])
+    rows.append([button("🔙 بازگشت", "ck|home")])
+    return PLATFORMS[platform], InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 @router.callback_query(F.data.startswith("ck|"))
-async def on_cookies(callback: CallbackQuery, config: Config, state: FSMContext) -> None:
-    parts = (callback.data or "").split("|")
-    action = parts[1]
+async def on_cookies(callback: CallbackQuery, downloader: Downloader, state: FSMContext) -> None:
+    message = callback.message
+    if not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE:
+        await callback.answer("مدیریت کوکی فقط در گفت‌وگوی خصوصی انجام می‌شود.", show_alert=True)
+        return
+    _, action, *args = (callback.data or "").split("|")
+    value = args[0] if args else ""
+    pool = downloader.cookies
+    owner = callback.from_user.id
     await callback.answer()
-    if action == "home":
+    if action in {"home", "mode"}:
+        if action == "mode":
+            pool.toggle_mode()
         await state.clear()
-        await show(callback, *status_view(config))
+        await show(callback, *status_view(pool))
     elif action == "help":
         await show(callback, GUIDE, InlineKeyboardMarkup(inline_keyboard=[
             [button("🔙 بازگشت", "ck|home")]]))
-    elif action == "up" and parts[2] in PLATFORMS:
+    elif action == "list" and value in PLATFORMS:
+        await state.clear()
+        await show(callback, *platform_view(pool, value, owner))
+    elif action == "up" and value in PLATFORMS:
         await state.set_state(CookieForm.upload)
-        await state.update_data(platform=parts[2])
-        await callback.message.answer(
-            f"📤 کوکی {PLATFORMS[parts[2]]} را بفرستید:\n"
-            "• فایل cookies.txt یا فایل JSON\n"
-            "• یا متن کپی شده از Cookie-Editor را Paste کنید\n\n"
-            "آموزش: دکمه «❓ آموزش تهیه کوکی» در منوی کوکی‌ها.\n↩️ لغو: /cancel")
-    elif action == "del" and parts[2] in PLATFORMS:
-        if path := config.cookies_for(parts[2]):
-            path.unlink(missing_ok=True)
-        await show(callback, *status_view(config))
+        await state.update_data(platform=value)
+        await message.answer(
+            f"📤 کوکی {PLATFORMS[value]} را به‌صورت متن، TXT، JSON یا فایل ZIP بفرستید. "
+            "می‌توانید چند فایل پشت سر هم ارسال کنید. برای پایان /cancel را بزنید.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [button("🔙 بازگشت", f"ck|list|{value}")]]))
+    elif action in {"get", "ask", "del"} and (ref := (cookie_confirmations if action == "del" else cookie_refs).get(value)):
+        allowed, platform, path, inode, modified = ref
+        if allowed != owner:
+            return
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            info = None
+        if info is None or (info.st_ino, info.st_mtime_ns) != (inode, modified):
+            await show(callback, *platform_view(pool, platform, owner))
+        elif action == "ask":
+            confirmation = cookie_confirmations.put(ref)
+            cookie_refs.pop(value)
+            await show(callback, "این حساب حذف شود؟", InlineKeyboardMarkup(inline_keyboard=[
+                [button("حذف حساب", f"ck|del|{confirmation}", "danger")],
+                [button("🔙 بازگشت", f"ck|list|{platform}")]]))
+        elif action == "del":
+            cookie_confirmations.pop(value)
+            pool.delete(path)
+            await show(callback, *platform_view(pool, platform, owner))
+        else:
+            await message.answer_document(
+                BufferedInputFile(path.read_bytes(), filename=f"{platform}.txt"),
+                protect_content=True,
+            )
 
 
-@router.message(CookieForm.upload)
-async def got_cookies(message: Message, bot: Bot, config: Config, state: FSMContext) -> None:
-    platform = (await state.get_data())["platform"]
+@router.message(CookieForm.upload, F.chat.type == ChatType.PRIVATE)
+async def got_cookies(message: Message, bot: Bot, downloader: Downloader, state: FSMContext) -> None:
+    platform = (await state.get_data()).get("platform")
+    if platform not in PLATFORMS:
+        await state.clear()
+        return
     if message.document:
-        if (message.document.file_size or 0) > 2 * 1024 * 1024:
-            await message.answer("⚠️ فایل خیلی بزرگ است.")
+        if (message.document.file_size or 0) > MAX_ARCHIVE_BYTES:
+            await message.answer("⚠️ حجم فایل بیشتر از پنج مگابایت است.")
             return
         buffer = io.BytesIO()
         await bot.download(message.document, destination=buffer)
-        raw = buffer.getvalue().decode("utf-8", errors="replace")
+        data = buffer.getvalue()
     elif message.text:
-        raw = message.text
+        data = message.text.encode()
     else:
-        await message.answer("⚠️ فایل یا متن کوکی را بفرستید. لغو: /cancel")
+        await message.answer("⚠️ فایل یا متن کوکی را بفرستید. لغو /cancel")
         return
     try:
-        parsed = parse_cookies(raw, platform)
+        await message.delete()
+    except TelegramAPIError:
+        pass
+    try:
+        documents = cookie_documents(data)
     except CookieError as exc:
-        await message.answer(f"❌ {html.escape(str(exc))}\nدوباره بفرستید یا /cancel")
+        await message.answer(f"❌ {html.escape(str(exc))}")
         return
-    config.cookies_dir.mkdir(parents=True, exist_ok=True)
-    (config.cookies_dir / f"{platform}.txt").write_text(parsed.text, encoding="utf-8")
-    await state.clear()
-    # The pasted cookies are a login secret: remove them from the chat.
-    if message.text:
+    saved = guests = 0
+    failures = []
+    for index, raw in enumerate(documents, 1):
         try:
-            await message.delete()
-        except Exception:
-            pass
-    note = ("✅ ورود به حساب پیدا شد." if parsed.has_session else
-            "⚠️ کوکی ورود (session) پیدا نشد؛ احتمالا هنگام خروجی گرفتن وارد حساب نبودید.")
-    await message.answer(f"✅ {parsed.count} کوکی {PLATFORMS[platform]} ذخیره شد.\n{note}\n\n"
-                         "حالا یک لینک بفرستید تا تست کنید.")
-    await show(message, *status_view(config))
+            parsed = parse_cookies(raw, platform)
+            downloader.cookies.save(platform, parsed)
+            saved += 1
+            guests += not parsed.has_session
+        except CookieError as exc:
+            failures.append(f"▫️ {index} · {html.escape(str(exc))}")
+    summary = f"✅ ذخیره شد: {saved} · بدون نشست ورود: {guests}"
+    text, keyboard = platform_view(downloader.cookies, platform, message.from_user.id)
+    await show(message, "\n".join([text, summary, *failures]), keyboard)

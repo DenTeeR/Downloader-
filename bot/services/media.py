@@ -37,6 +37,7 @@ class MediaFile:
     width: int | None = None
     height: int | None = None
     thumbnail: Path | None = None
+    description: str | None = None
 
     @property
     def size(self) -> int:
@@ -182,3 +183,26 @@ def tag_mp3(path: Path, *, title: str, artist: str, album: str | None,
         tags.save(path)
     except Exception:  # never fail a download because of tags
         log.exception("Could not write ID3 tags to %s", path)
+
+
+
+def tag_music(path: Path, *, title: str, artist: str, album: str | None, cover: bytes | None) -> None:
+    if path.suffix == ".mp3":
+        tag_mp3(path, title=title, artist=artist, album=album, cover=cover)
+        return
+    if path.suffix != ".m4a":
+        return
+    try:
+        from mutagen.mp4 import MP4, MP4Cover
+        audio = MP4(path)
+        audio["©nam"] = [title]
+        audio["©ART"] = [artist]
+        if album:
+            audio["©alb"] = [album]
+        if cover and cover.startswith(b"\xff\xd8"):
+            audio["covr"] = [MP4Cover(cover, imageformat=MP4Cover.FORMAT_JPEG)]
+        elif cover and cover.startswith(b"\x89PNG"):
+            audio["covr"] = [MP4Cover(cover, imageformat=MP4Cover.FORMAT_PNG)]
+        audio.save()
+    except Exception:
+        log.warning("Could not save M4A metadata")

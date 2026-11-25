@@ -28,6 +28,7 @@ class Outgoing:
     width: int | None = None
     height: int | None = None
     thumbnail: InputFile | None = None
+    spoiler: bool = False
 
 
 def from_files(files: list[MediaFile]) -> list[Outgoing]:
@@ -46,19 +47,20 @@ def from_files(files: list[MediaFile]) -> list[Outgoing]:
 def from_cache(payload: list[dict[str, Any]]) -> list[Outgoing]:
     return [
         Outgoing(kind=item["kind"], media=item["file_id"],
-                 title=item.get("title"), performer=item.get("performer"))
+                 title=item.get("title"), performer=item.get("performer"), duration=item.get("duration"))
         for item in payload
     ]
 
 
-def _entry(message: Message) -> dict[str, Any] | None:
+def cache_entry(message: Message) -> dict[str, Any] | None:
     if message.video:
         return {"kind": "video", "file_id": message.video.file_id}
     if message.photo:
         return {"kind": "photo", "file_id": message.photo[-1].file_id}
     if message.audio:
         return {"kind": "audio", "file_id": message.audio.file_id,
-                "title": message.audio.title, "performer": message.audio.performer}
+                "title": message.audio.title, "performer": message.audio.performer,
+                "duration": message.audio.duration}
     if message.animation:
         return {"kind": "animation", "file_id": message.animation.file_id}
     if message.document:
@@ -77,7 +79,9 @@ async def _retry(call: Callable[[], Awaitable[T]]) -> T:
 
 async def send_items(bot: Bot, chat_id: int, items: list[Outgoing], caption: str,
                      reply_to: int | None = None,
-                     keyboard: InlineKeyboardMarkup | None = None) -> list[dict[str, Any]]:
+                     keyboard: InlineKeyboardMarkup | None = None, *,
+                     thread_id: int | None = None,
+                     on_sent: Callable[[Message], Awaitable[None]] | None = None) -> list[dict[str, Any]]:
     """Send everything; returns cache entries (kind + file_id) in order.
     `keyboard` goes under single files (albums cannot carry buttons)."""
     reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) \
@@ -99,30 +103,40 @@ async def send_items(bot: Bot, chat_id: int, items: list[Outgoing], caption: str
                         width=item.width, height=item.height, duration=item.duration,
                         supports_streaming=True,
                     ))
+            if len(group) == 1:
+                item = visual[start]
+                sent.append(await _retry(
+                    lambda i=item: send_single(bot, chat_id, i, "", reply, keyboard, thread_id)))
+                continue
             sent += await _retry(lambda g=group: bot.send_media_group(
-                chat_id, media=g, reply_parameters=reply))
+                chat_id, media=g, reply_parameters=reply, message_thread_id=thread_id))
     elif visual:
         others.insert(0, visual[0])
 
     for item in others:
         sent.append(await _retry(
-            lambda i=item: _send_single(bot, chat_id, i, caption, reply, keyboard)))
+            lambda i=item: send_single(bot, chat_id, i, caption, reply, keyboard, thread_id)))
 
-    return [e for e in (_entry(m) for m in sent) if e]
+    if on_sent:
+        for message in sent:
+            await on_sent(message)
+    return [e for e in (cache_entry(m) for m in sent) if e]
 
 
-async def _send_single(bot: Bot, chat_id: int, item: Outgoing, caption: str,
+async def send_single(bot: Bot, chat_id: int, item: Outgoing, caption: str,
                        reply: ReplyParameters | None,
-                       keyboard: InlineKeyboardMarkup | None = None) -> Message:
+                       keyboard: InlineKeyboardMarkup | None = None,
+                      thread_id: int | None = None) -> Message:
     common: dict[str, Any] = {"caption": caption, "reply_parameters": reply,
-                              "reply_markup": keyboard}
+                              "reply_markup": keyboard, "message_thread_id": thread_id}
     if item.kind == "video":
         return await bot.send_video(
             chat_id, video=item.media, thumbnail=item.thumbnail, width=item.width,
-            height=item.height, duration=item.duration, supports_streaming=True, **common,
+            height=item.height, duration=item.duration, supports_streaming=True,
+            has_spoiler=item.spoiler or None, **common,
         )
     if item.kind == "photo":
-        return await bot.send_photo(chat_id, photo=item.media, **common)
+        return await bot.send_photo(chat_id, photo=item.media, has_spoiler=item.spoiler or None, **common)
     if item.kind == "audio":
         return await bot.send_audio(
             chat_id, audio=item.media, thumbnail=item.thumbnail, title=item.title,

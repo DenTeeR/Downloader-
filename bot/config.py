@@ -1,8 +1,9 @@
 """Bot configuration, loaded from environment variables (or a .env file)."""
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -22,7 +23,7 @@ class Channel:
 
 @dataclass(frozen=True)
 class Config:
-    bot_token: str
+    bot_token: str = field(repr=False)
     admin_ids: frozenset[int]
     force_join_channels: tuple[Channel, ...]
     bot_api_server: str | None
@@ -36,6 +37,15 @@ class Config:
     js_runtime: str
     youtube_pot_url: str | None
     cache_enabled: bool
+    youtube_proxy: str | None = None
+    gallery_proxy: str | None = None
+    music_keep_format: bool = False
+    enable_bot_updates: bool = False
+    radio_targets: dict[int, str] = field(default_factory=dict, repr=False)
+
+    def proxy_for(self, platform: str) -> str | None:
+        specific = self.youtube_proxy if platform.startswith("youtube") else self.gallery_proxy
+        return specific or self.proxy
 
     def cookies_for(self, platform: str) -> Path | None:
         """Return cookies/<platform>.txt if it exists (Netscape format)."""
@@ -72,6 +82,13 @@ def load_config() -> Config:
     default_limit = 2000 if api_server else 50
     max_mb = int(os.getenv("MAX_FILE_SIZE_MB", "").strip() or default_limit)
 
+    try:
+        radio_targets = json.loads(os.getenv("RADIO_TARGETS", "").strip() or "{}")
+        if not isinstance(radio_targets, dict):
+            raise ValueError
+        radio_targets = {int(chat): address for chat, address in list(radio_targets.items())[:3]}
+    except (ValueError, TypeError) as exc:
+        raise SystemExit("RADIO_TARGETS must be a JSON object keyed by Telegram chat ID.") from exc
     return Config(
         bot_token=token,
         admin_ids=frozenset(
@@ -88,5 +105,10 @@ def load_config() -> Config:
         proxy=os.getenv("PROXY", "").strip() or None,
         js_runtime=os.getenv("JS_RUNTIME", "deno").strip().lower() or "deno",
         youtube_pot_url=os.getenv("YOUTUBE_POT_URL", "").strip() or None,
+        youtube_proxy=os.getenv("YOUTUBE_PROXY", "").strip() or None,
+        radio_targets=radio_targets,
+        enable_bot_updates=_bool(os.getenv("ENABLE_BOT_UPDATES"), False),
+        music_keep_format=_bool(os.getenv("MUSIC_KEEP_FORMAT"), False),
+        gallery_proxy=os.getenv("GALLERY_PROXY", "").strip() or None,
         cache_enabled=_bool(os.getenv("CACHE_ENABLED"), True),
     )

@@ -139,7 +139,11 @@ class Design:
         raise KeyError(key)
 
     def template(self, key: str) -> str:
-        return self.data["texts"].get(key) or self.text_spec(key).default
+        spec = self.text_spec(key)
+        legacy = key.removeprefix(f"{spec.category}_")
+        if key != legacy and legacy in TEXTS and spec.placeholders == TEXTS[legacy].placeholders:
+            return self.data["texts"].get(key) or self.data["texts"].get(legacy) or spec.default
+        return self.data["texts"].get(key) or spec.default
 
     def is_custom_text(self, key: str) -> bool:
         return key in self.data["texts"]
@@ -169,7 +173,11 @@ class Design:
     # ---- stickers ----------------------------------------------------------
 
     def sticker(self, key: str) -> str | None:
-        return self.data["stickers"].get(key)
+        sticker = self.data["stickers"].get(key)
+        if sticker is None and key in TEXTS:
+            legacy = key.removeprefix(f"{TEXTS[key].category}_")
+            return self.data["stickers"].get(legacy)
+        return sticker
 
     async def set_sticker(self, key: str, file_id: str | None) -> None:
         if file_id:

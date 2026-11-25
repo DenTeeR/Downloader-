@@ -18,52 +18,69 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import InlineKeyboardMarkup, ReplyParameters
 
 from .ui import Design
+from .ui.texts import TEXTS
 from .utils import format_size, progress_bar
 
 
 class StatusMessage:
     def __init__(self, bot: Bot, design: Design, chat_id: int, message_id: int, *,
-                 is_caption: bool = False, interval: float = 3.0) -> None:
+                 is_caption: bool = False, interval: float = 3.0,
+                 thread_id: int | None = None, service: str | None = None) -> None:
         self.bot = bot
         self.design = design
         self.chat_id = chat_id
         self.message_id = message_id
         self.is_caption = is_caption
         self.interval = interval
+        self.thread_id = thread_id
+        self.service = service
+        self.keep = False
+        self.controls: InlineKeyboardMarkup | None = None
         self.prefix = ""   # e.g. "🎵 2 از 10 — " for playlist items (HTML)
         self.banner = ""   # fixed text above everything (playlist title, HTML)
         self._header = ""
         self._pending: str | None = None
         self._shown: str | None = None
+        self._shown_markup: InlineKeyboardMarkup | None = None
         self._task: asyncio.Task | None = None
         self._sticker_file: str | None = None
         self._sticker_msg: int | None = None
 
     @classmethod
     async def create(cls, bot: Bot, design: Design, chat_id: int, reply_to: int | None,
-                     key: str, /, **params: Any) -> "StatusMessage":
+                     key: str, /, *, thread_id: int | None = None,
+                     service: str | None = None, **params: Any) -> "StatusMessage":
+        key = cls.scoped_key(service, key)
         text = design.text(key, **params)
         reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) \
             if reply_to else None
-        msg = await bot.send_message(chat_id, text, reply_parameters=reply)
-        status = cls(bot, design, chat_id, msg.message_id)
+        msg = await bot.send_message(chat_id, text, reply_parameters=reply, message_thread_id=thread_id)
+        status = cls(bot, design, chat_id, msg.message_id, thread_id=thread_id, service=service)
         status._shown = text
         await status._swap_sticker(key)
         return status
+
+    @staticmethod
+    def scoped_key(service: str | None, key: str) -> str:
+        candidate = f"{service}_{key}"
+        return candidate if candidate in TEXTS else key
 
     # ---- screens -----------------------------------------------------------
 
     async def show(self, key: str, markup: InlineKeyboardMarkup | None = None, /,
                    *, suffix: str = "", **params: Any) -> None:
         """Switch to a screen: its text (with prefix/banner) and its sticker."""
+        key = self.scoped_key(self.service, key)
         await self.set(self.prefix + self.design.text(key, **params) + suffix, markup)
         await self._swap_sticker(key)
 
     async def set(self, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
         """Edit the message right away."""
+        if markup is None:
+            markup = self.controls
         if self.banner:
             text = f"{self.banner}\n\n{text}"
-        if text == self._shown and markup is None:
+        if text == self._shown and markup == self._shown_markup:
             return
         try:
             if self.is_caption:
@@ -77,6 +94,7 @@ class StatusMessage:
                     reply_markup=markup,
                 )
             self._shown = text
+            self._shown_markup = markup
         except TelegramRetryAfter:
             pass
         except TelegramAPIError:  # "message is not modified", deleted message, ...
@@ -89,7 +107,7 @@ class StatusMessage:
         await self._delete_sticker()
         if wanted:
             try:
-                msg = await self.bot.send_sticker(self.chat_id, wanted)
+                msg = await self.bot.send_sticker(self.chat_id, wanted, message_thread_id=self.thread_id)
                 self._sticker_file, self._sticker_msg = wanted, msg.message_id
             except TelegramAPIError:
                 pass
@@ -103,7 +121,7 @@ class StatusMessage:
     # ---- progress ----------------------------------------------------------
 
     async def start_progress(self, key: str = "downloading") -> None:
-        self._header = self.prefix + self.design.text(key)
+        self._header = self.prefix + self.design.text(self.scoped_key(self.service, key))
         await self.show(key)
         if self._task is None:
             self._task = asyncio.create_task(self._loop())

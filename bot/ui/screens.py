@@ -15,17 +15,17 @@ log = logging.getLogger(__name__)
 
 async def send_screen(bot: Bot, chat_id: int, design: Design, key: str, /, *,
                       keyboard: InlineKeyboardMarkup | None = None,
-                      reply_to: int | None = None, **params: Any) -> Message:
+                      reply_to: int | None = None, thread_id: int | None = None, **params: Any) -> Message:
     reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True) \
         if reply_to else None
     if sticker := design.sticker(key):
         try:
-            await bot.send_sticker(chat_id, sticker, reply_parameters=reply)
+            await bot.send_sticker(chat_id, sticker, reply_parameters=reply, message_thread_id=thread_id)
             reply = None  # the text follows the sticker directly
         except TelegramAPIError as exc:
             log.warning("Sticker of screen %s could not be sent: %s", key, exc)
     return await bot.send_message(chat_id, design.text(key, **params),
-                                  reply_markup=keyboard, reply_parameters=reply)
+                                  reply_markup=keyboard, reply_parameters=reply, message_thread_id=thread_id)
 
 
 async def edit_screen(message: Message, design: Design, key: str, /, *,

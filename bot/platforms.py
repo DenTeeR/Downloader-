@@ -18,6 +18,19 @@ class Platform(str, Enum):
     PINTEREST = "pinterest"
     SPOTIFY = "spotify"
     SOUNDCLOUD = "soundcloud"
+    TIKTOK = "tiktok"
+    TWITTER = "twitter"
+    DEEZER = "deezer"
+    PORNHUB = "pornhub"
+    BEEG = "beeg"
+    XNXX = "xnxx"
+    XVIDEOS = "xvideos"
+    YOUPORN = "youporn"
+    EPORNER = "eporner"
+
+
+ADULT_PLATFORMS = (Platform.PORNHUB, Platform.BEEG, Platform.XNXX, Platform.XVIDEOS,
+                   Platform.YOUPORN, Platform.EPORNER)
 
 
 PLATFORM_LABELS = {
@@ -26,6 +39,10 @@ PLATFORM_LABELS = {
     Platform.PINTEREST: "پینترست",
     Platform.SPOTIFY: "اسپاتیفای",
     Platform.SOUNDCLOUD: "ساندکلود",
+    Platform.TIKTOK: "تیک‌تاک",
+    Platform.TWITTER: "X",
+    Platform.DEEZER: "دیزر",
+    **{platform: platform.value.upper() for platform in ADULT_PLATFORMS},
 }
 
 _DOMAINS: dict[Platform, tuple[str, ...]] = {
@@ -34,6 +51,10 @@ _DOMAINS: dict[Platform, tuple[str, ...]] = {
     Platform.PINTEREST: ("pinterest.com", "pin.it"),
     Platform.SPOTIFY: ("spotify.com", "spotify.link", "spotify.app.link"),
     Platform.SOUNDCLOUD: ("soundcloud.com", "snd.sc", "soundcloud.app.goo.gl"),
+    Platform.TIKTOK: ("tiktok.com",),
+    Platform.TWITTER: ("x.com", "twitter.com"),
+    Platform.DEEZER: ("deezer.com",),
+    **{platform: (f"{platform.value}.com",) for platform in ADULT_PLATFORMS},
 }
 
 # Short-link hosts that must be expanded before the URL can be processed.
@@ -42,7 +63,7 @@ _SHORT_HOSTS = ("pin.it", "spotify.link", "spotify.app.link", "on.soundcloud.com
 
 _SPOTIFY_RE = re.compile(
     r"open\.spotify\.com/(?:intl-[a-z]{2}(?:-[a-z]{2})?/|embed/)?"
-    r"(track|album|playlist)/([A-Za-z0-9]{22})"
+    r"(track|album|playlist|artist)/([A-Za-z0-9]{22})"
 )
 _YOUTUBE_ID_RE = re.compile(
     r"(?:v=|/shorts/|/live/|/embed/|youtu\.be/|/v/)([A-Za-z0-9_-]{11})"
@@ -62,7 +83,13 @@ def extract_url(text: str | None) -> str | None:
 
 
 def _host(url: str) -> str:
-    host = (urlparse(url).hostname or "").lower()
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in {"https", "http"} or parsed.username or parsed.password:
+            return ""
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return ""
     return host[4:] if host.startswith("www.") else host
 
 
@@ -83,6 +110,10 @@ def detect_platform(url: str) -> Platform | None:
 
 def is_short_link(url: str) -> bool:
     host = _host(url)
+    if host in {"vm.tiktok.com", "vt.tiktok.com"} or (
+        host == "tiktok.com" and urlparse(url).path.startswith("/t/")
+    ):
+        return True
     if _host_matches(host, "instagram.com") and urlparse(url).path.startswith("/share/"):
         return True  # instagram.com/share/... redirects to the real post
     return any(_host_matches(host, h) for h in _SHORT_HOSTS)
@@ -92,20 +123,60 @@ async def expand_short_link(url: str, proxy: str | None = None) -> str:
     """Follow redirects of short links (pin.it, spotify.link, on.soundcloud.com...)."""
     if not is_short_link(url):
         return url
-    try:
-        async with httpx.AsyncClient(
-            follow_redirects=True, timeout=20, proxy=proxy, headers={"User-Agent": USER_AGENT}
-        ) as client:
-            resp = await client.get(url)
-    except httpx.HTTPError:
+    platform = detect_platform(url)
+    if not platform:
         return url
-    final = str(resp.url)
-    # Spotify app links sometimes land on an HTML page that holds the real link.
-    if "spotify" in url and not _SPOTIFY_RE.search(final):
-        match = _SPOTIFY_RE.search(resp.text)
+    try:
+        async with httpx.AsyncClient(timeout=10, proxy=proxy, headers={"User-Agent": USER_AGENT}) as client:
+            for _ in range(4):
+                async with client.stream("GET", url) as response:
+                    target = response.next_request
+                    if target is None:
+                        if platform is Platform.SPOTIFY and not spotify_parts(url):
+                            page = bytearray()
+                            async for data in response.aiter_bytes(chunk_size=16384):
+                                page.extend(data)
+                                if len(page) >= 512 * 1024:
+                                    break
+                            match = _SPOTIFY_RE.search(page.decode(errors="replace"))
+                            if match:
+                                return f"https://open.spotify.com/{match[1]}/{match[2]}"
+                        return url
+                    address = str(target.url)
+                    if target.url.scheme != "https" or target.url.userinfo or (
+                        detect_platform(address) is not platform
+                    ):
+                        return url
+                    if platform is Platform.TIKTOK and target.url.host not in {
+                        "tiktok.com", "www.tiktok.com", "vm.tiktok.com", "vt.tiktok.com",
+                    }:
+                        return url
+                    url = address
+                    if not is_short_link(url) and not (
+                        platform is Platform.SPOTIFY and not spotify_parts(url)
+                    ):
+                        return url
+    except httpx.HTTPError:
+        pass
+    return url
+
+
+def canonical_social_post(platform: Platform, url: str) -> str | None:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or parsed.username or parsed.password:
+        return None
+    host = _host(url)
+    path = parsed.path.rstrip("/")
+    if platform is Platform.TIKTOK and host in {"tiktok.com", "m.tiktok.com"}:
+        if re.fullmatch(r"/(?:@[\w.]+/(?:video|photo)|share/video)/[0-9]+", path, re.ASCII):
+            return f"https://www.tiktok.com{path}"
+    elif platform is Platform.TWITTER and host in {
+        "x.com", "mobile.x.com", "twitter.com", "mobile.twitter.com", "m.twitter.com"
+    }:
+        match = re.fullmatch(r"/(?:[A-Za-z0-9_]+|i/web)/status/([0-9]+)(?:/(?:photo|video)/[0-9]+)?", path)
         if match:
-            return f"https://open.spotify.com/{match.group(1)}/{match.group(2)}"
-    return final
+            return f"https://x.com/i/status/{match[1]}"
+    return None
 
 
 def spotify_parts(url: str) -> tuple[str, str] | None:

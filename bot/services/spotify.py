@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from urllib.parse import urlsplit
 from dataclasses import dataclass
 
 import httpx
@@ -38,6 +39,7 @@ class SpotifyCollection:
     kind: str  # track | album | playlist
     title: str
     tracks: list[SpotifyTrack]
+    cover: str | None = None
 
 
 def _best_image(entity: dict) -> str | None:
@@ -82,12 +84,12 @@ async def fetch_spotify(kind: str, item_id: str, proxy: str | None = None) -> Sp
             id=item_id, title=title, artists=artists or entity.get("subtitle", ""),
             duration=_seconds(entity.get("duration")), cover_url=cover,
         )
-        return SpotifyCollection(kind, title, [track])
+        return SpotifyCollection(kind, title, [track], cover)
 
     tracks = []
     for item in entity.get("trackList") or []:
         uri = item.get("uri") or ""
-        if not uri.startswith("spotify:track:") or not item.get("title"):
+        if not re.fullmatch(r"spotify:track:[A-Za-z0-9]{22}", uri) or not item.get("title") or item.get("isPlayable") is False:
             continue
         tracks.append(SpotifyTrack(
             id=uri.rsplit(":", 1)[-1],
@@ -100,14 +102,27 @@ async def fetch_spotify(kind: str, item_id: str, proxy: str | None = None) -> Sp
         ))
     if not tracks:
         raise DownloadError("err_playlist_empty")
-    return SpotifyCollection(kind, title, tracks)
+    return SpotifyCollection(kind, title, tracks, cover)
 
 
 async def download_bytes(url: str, proxy: str | None = None) -> bytes | None:
     try:
-        async with httpx.AsyncClient(timeout=20, proxy=proxy, follow_redirects=True) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            return resp.content
-    except httpx.HTTPError:
+        parsed = urlsplit(url)
+        host = parsed.hostname or ""
+        if parsed.scheme != "https" or parsed.username or parsed.password or not (
+            host == "i.scdn.co" or host.endswith((".spotifycdn.com", ".mzstatic.com", ".dzcdn.net"))
+        ):
+            return None
+        async with httpx.AsyncClient(timeout=20, proxy=proxy) as client:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                if not response.headers.get("content-type", "").startswith("image/"):
+                    return None
+                result = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    result.extend(chunk)
+                    if len(result) > 8 * 1024 * 1024:
+                        return None
+                return bytes(result)
+    except (httpx.HTTPError, ValueError):
         return None
