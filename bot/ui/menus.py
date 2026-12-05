@@ -7,15 +7,18 @@ from ..config import Channel
 from .design import Btn, Design
 
 
-def start_keyboard(design: Design, bot_username: str) -> InlineKeyboardMarkup | None:
-    return design.keyboard("start", {
-        "help": Btn(callback="pg|help"),
-        "add_group": Btn(url=f"https://t.me/{bot_username}?startgroup=true"),
-    })
+def start_keyboard(design: Design, bot_username: str, *, allow_groups: bool = True) -> InlineKeyboardMarkup | None:
+    buttons = {"help": Btn(callback="pg|help")}
+    if allow_groups:
+        buttons["add_group"] = Btn(url=f"https://t.me/{bot_username}?startgroup=true&admin=manage_chat")
+    return design.keyboard("start", buttons)
 
 
-def help_keyboard(design: Design) -> InlineKeyboardMarkup | None:
-    return design.keyboard("help", {"back": Btn(callback="pg|start")})
+def help_keyboard(design: Design, bot_username: str = "", *, allow_groups: bool = True) -> InlineKeyboardMarkup | None:
+    buttons = {"back": Btn(callback="pg|start")}
+    if bot_username and allow_groups:
+        buttons["add_group"] = Btn(url=f"https://t.me/{bot_username}?startgroup=true&admin=manage_chat")
+    return design.keyboard("help", buttons)
 
 
 def page_keyboard(design: Design, pid: str) -> InlineKeyboardMarkup | None:

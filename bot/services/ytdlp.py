@@ -13,7 +13,9 @@ from yt_dlp.utils import DownloadError as YtDownloadError
 
 from ..config import Config
 from .cookies import CookiePool
+from .beeg import BeegPlaybackIE
 from .media import DownloadError, MediaFile, kind_for, media_files_in
+from .tikporn import inspect_video
 
 log = logging.getLogger(__name__)
 
@@ -110,9 +112,19 @@ class YtDlp:
                     pass
         return hook
 
+    def _source(self, ydl: yt_dlp.YoutubeDL, url: str, platform: str, *, download: bool) -> dict:
+        if platform == "tikporn":
+            return ydl.process_ie_result(inspect_video(url, self.config.proxy_for(platform)), download=download)
+        if platform == "beeg":
+            ydl.add_info_extractor(BeegPlaybackIE())
+            return ydl.extract_info(url, download=download, ie_key=BeegPlaybackIE.ie_key())
+        return ydl.extract_info(url, download=download)
+
     # ---- info --------------------------------------------------------------
 
     def _extract_sync(self, url: str, platform: str, flat: bool, cookie: Path | None, limit: int | None) -> dict:
+        if platform == "tikporn":
+            return inspect_video(url, self.config.proxy_for(platform))
         opts = self._opts(platform, cookie=cookie)
         opts.pop("max_filesize")
         if flat:
@@ -121,7 +133,7 @@ class YtDlp:
         if limit:
             opts["playlistend"] = limit
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=False)
+            info = self._source(ydl, url, platform, download=False)
             return ydl.sanitize_info(info)
 
     async def extract(self, url: str, platform: str, *, flat: bool = False,
@@ -135,7 +147,7 @@ class YtDlp:
         return await self.cookies.attempt(platform, run)
 
     @staticmethod
-    def youtube_qualities(info: dict, *, include_hls: bool = False) -> list[tuple[int, int | None]]:
+    def youtube_qualities(info: dict, *, include_hls: bool = False, native: bool = False) -> list[tuple[int, int | None]]:
         """(height, estimated size in bytes) for each standard resolution available."""
         formats = info.get("formats") or []
         duration = info.get("duration") or 0
@@ -154,10 +166,12 @@ class YtDlp:
         audio_size = max((s for s in audio_sizes if s), default=0)
 
         result = []
-        for height in YOUTUBE_HEIGHTS:
+        heights = sorted({f["height"] for f in formats if type(f.get("height")) is int}) if native else YOUTUBE_HEIGHTS
+        for height in heights:
             candidates = [
                 f for f in formats
-                if f.get("vcodec") not in (None, "none") and f.get("height") == height
+                if f.get("vcodec") not in (None, "none", "images") and not f.get("has_drm")
+                and f.get("height") == height
                 and (f.get("protocol", "https").startswith("http") or
                      (include_hls and f.get("protocol", "").startswith("m3u8")))
             ]
@@ -192,7 +206,7 @@ class YtDlp:
                        height: int | None, progress: ProgressCallback | None,
                        cookie: Path | None, preserve_audio: bool) -> list[MediaFile]:
         opts = self._opts(platform, workdir, progress, cookie)
-        opts["writethumbnail"] = True
+        opts["writethumbnail"] = platform != "tikporn"
         thumb_pp = {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"}
         if audio:
             opts["format"] = ("bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best"
@@ -205,7 +219,7 @@ class YtDlp:
             ]
         else:
             if height:
-                opts["format"] = f"bv*[height<={height}]+ba/b[height<={height}]/b"
+                opts["format"] = f"bv*[height<={height}]+ba/b[height<={height}]/bv[height<={height}]"
             else:
                 opts["format"] = "bv*+ba/b"
             # Telegram plays h264/aac in mp4 everywhere; prefer it at equal resolution.
@@ -226,7 +240,7 @@ class YtDlp:
                 processors = ydl._pps["post_process"]
                 index = next(i for i, pp in enumerate(processors) if isinstance(pp, FFmpegExtractAudioPP))
                 processors[index] = KeepCompatibleAudio(ydl, preferredcodec="mp3", preferredquality="160")
-            info = ydl.sanitize_info(ydl.extract_info(url, download=True))
+            info = ydl.sanitize_info(self._source(ydl, url, platform, download=True))
 
         entries = info.get("entries") or [info]
         files: list[MediaFile] = []

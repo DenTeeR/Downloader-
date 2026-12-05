@@ -46,6 +46,7 @@ def admin_router(name: str) -> Router:
 
 
 router = admin_router("admin")
+reply_admin = Router(name="reply-admin")
 
 
 class Broadcast(StatesGroup):
@@ -207,7 +208,7 @@ async def manage_administrator(message: Message, command: CommandObject, bot: Bo
             if user_id in config.admin_ids:
                 await message.answer("شناسهٔ مدیر اصلی در تنظیمات سرور ثبت شده است.")
                 return
-            await db.revoke_admin(user_id)
+            await db.revoke_admin_tree(user_id)
             try:
                 await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=user_id))
             except TelegramAPIError:
@@ -232,3 +233,49 @@ async def admins_panel(callback: CallbackQuery, config: Config, db: Database) ->
                                          "\n\n<code>/addadmin @username</code>\n"
                                          "<code>/deladmin @username</code>",
                                          reply_markup=panel_keyboard())
+
+
+@reply_admin.message(Command("add_admin", "delete_admin", "list_admin"))
+async def reply_administrator(message: Message, command: CommandObject, bot: Bot,
+                              config: Config, db: Database) -> None:
+    owner = message.from_user
+    if not owner or owner.id not in config.admin_ids:
+        return
+    if message.chat.type != ChatType.PRIVATE and await db.get_setting("feature:groups") == "off":
+        return
+    admins = await db.admin_ids(config)
+    if command.command == "list_admin":
+        argument = (command.args or "1").strip()
+        if not re.fullmatch(r"[1-9][0-9]{0,5}", argument):
+            await message.reply("شمارهٔ صفحه را بعد از <code>/list_admin</code> بنویسید.")
+            return
+        start = (int(argument) - 1) * 10
+        rows = [f'<a href="tg://user?id={user}">{user}</a> · {"اصلی" if user in config.admin_ids else "افزوده‌شده"}'
+                for user in sorted(admins)[start:start + 10]]
+        await message.reply("\n".join(rows) if rows else "در این صفحه مدیری وجود ندارد.")
+        return
+    reply = message.reply_to_message
+    target = reply.from_user if reply else None
+    if not target or target.is_bot or reply.sender_chat:
+        await message.reply("این دستور را در پاسخ به پیام خود کاربر بفرستید.")
+        return
+    if command.command == "add_admin":
+        if target.id in admins:
+            await message.reply("این حساب همین حالا مدیر است.")
+        else:
+            await db.grant_admin(target.id, owner.id)
+            await message.reply("دسترسی مدیر ثبت شد.")
+        return
+    if target.id in config.admin_ids:
+        await message.reply("شناسهٔ مدیر اصلی در تنظیمات سرور ثبت شده است.")
+        return
+    if target.id not in admins:
+        await message.reply("این حساب مدیر فعال نیست.")
+        return
+    removed = await db.revoke_admin_tree(target.id)
+    if removed:
+        try:
+            await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=target.id))
+        except TelegramAPIError:
+            pass
+    await message.reply(f"دسترسی {fa(removed)} حساب حذف شد.")

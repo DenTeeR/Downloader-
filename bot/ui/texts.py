@@ -242,6 +242,10 @@ TEXTS["youtube_post_text"] = TextSpec("youtube_post_text", "پست متنی یو
 TEXTS["youtube_posts_disabled"] = TextSpec("youtube_posts_disabled", "پست یوتیوب خاموش است",
                                          "دریافت پست‌های یوتیوب خاموش است.", "youtube")
 
+TEXTS["group_help"] = TextSpec("group_help", "راهنمای گروه",
+                              "🔗 لینک را در گروه بفرستید. اگر ربات پیام‌های عادی را دریافت نمی‌کند، "
+                              "به پیام ربات پاسخ دهید یا <code>/download@{bot} LINK</code> را بفرستید.",
+                              "general", ("bot",), sample={"bot": "DownloaderBot"})
 TEXTS["insta_usage"] = TextSpec("insta_usage", "راهنمای استوری",
                                "نام کاربری اینستاگرام را بنویسید. نمونه <code>/insta USERNAME</code>",
                                "instagram")
@@ -253,15 +257,20 @@ CATEGORIES["checkers"] = "👁 چکرها"
 for key, title, default in (
     ("check_help", "راهنمای چکر", "👁 <b>چکرها</b>\n<code>/insta_checker USERNAME</code>\n"
                                 "<code>/youtube_checker @CHANNEL videos</code>\n"
-                                "برای یوتیوب: videos، shorts، posts یا all"),
+                                "اینستاگرام <code>posts</code>، <code>stories</code> یا <code>all</code>\n"
+                                "یوتیوب <code>videos</code>، <code>shorts</code>، <code>posts</code> یا <code>all</code>"),
+    ("check_details", "جزئیات چکر", "👁 <b>{name}</b> · {kind}"),
+    ("err_disk_space", "فضای خالی کم است", "فضای خالی سرور برای این دریافت کافی نیست. کمی بعد دوباره تلاش کنید."),
+    ("queue_full", "صف پر است", "صف دانلود پر است. کمی بعد دوباره تلاش کنید."),
+    ("queue_interrupted", "کار قطع‌شده", "بات دوباره راه‌اندازی شد. برای بررسی نتیجه، به پیام‌های همین گفت‌وگو نگاه کنید. برای درخواست تازه لینک را دوباره بفرستید."),
     ("check_disabled", "چکر خاموش است", "چکرها خاموش‌اند."),
     ("check_limit", "سقف چکرها", "به سقف حساب‌های ثبت‌شده رسیده‌اید."),
     ("check_added", "ثبت حساب", "✅ حساب <b>{name}</b> ثبت شد. اولین بررسی فقط موارد موجود را ثبت می‌کند."),
     ("check_new", "محتوای تازه", "🆕 <b>{name}</b> محتوای تازه منتشر کرد.\n{url}"),
 ):
-    placeholders = tuple(name for name in ("name", "url") if "{" + name + "}" in default)
+    placeholders = tuple(name for name in ("name", "url", "kind") if "{" + name + "}" in default)
     TEXTS[key] = TextSpec(key, title, default, "checkers", placeholders,
-                          sample={key: value for key, value in {"name": "account", "url": "https://www.youtube.com/"}.items()
+                          sample={key: value for key, value in {"name": "account", "url": "https://www.youtube.com/", "kind": "پست"}.items()
                                   if key in placeholders})
 
 
@@ -273,6 +282,24 @@ for key, title, default in (
     ("radio_error", "خطای پخش رادیو", "ارتباط پخش برقرار نشد یا قطع شد."),
 ):
     TEXTS[key] = TextSpec(key, title, default, "radio")
+for key, label in (
+    ("radio_play", "▶️ پخش در رادیو"), ("radio_btn_mode", "حالت پخش"), ("radio_btn_previous", "⏮ قبلی"), ("radio_btn_clear", "خالی‌کردن صف"),
+):
+    TEXTS[key] = TextSpec(key, label, label, "radio", plain=True)
+for key, label, text in (
+    ("radio_open", "بازکردن رادیو", "📻 رادیو"),
+    ("radio_setup_usage", "راهنمای راه‌اندازی", "<code>/radio_setup -1001234567890</code> را با شناسهٔ گروه یا کانال بفرستید."),
+    ("radio_setup_unseen", "پخش مشاهده نشده", "ابتدا پخش زندهٔ مقصد را در تلگرام شروع کنید تا ربات آن را شناسایی کند."),
+    ("radio_setup_prompt", "دریافت کلید استریم", "آدرس RTMPS و کلید استریم را با یک فاصله در همین پی‌وی بفرستید. لغو با /radio_cancel."),
+    ("radio_setup_delete", "حذف پیام کلید", "پیام کلید پاک نشد. آن را حذف کنید و دوباره بفرستید."),
+    ("radio_setup_invalid", "نشانی استریم نامعتبر", "آدرس یا کلید معتبر نیست، یا ظرفیت ایستگاه‌ها پر است."),
+):
+    TEXTS[key] = TextSpec(key, label, text, "radio")
+TEXTS["radio_setup_done"] = TextSpec("radio_setup_done", "ثبت استریم",
+                                    "✅ مقصد ثبت شد. <code>/radio {chat}</code>", "radio", ("chat",),
+                                    sample={"chat": "-1001234567890"})
+TEXTS["radio_mode"] = TextSpec("radio_mode", "حالت فعلی رادیو", "حالت · {mode}", "radio", ("mode",),
+                               sample={"mode": "عادی"})
 TEXTS["radio_panel"] = TextSpec(
     "radio_panel", "پنل رادیو", "📻 <b>رادیو</b>\n🎵 {current}\n⏱ {elapsed} · در صف {count}",
     "radio", ("current", "elapsed", "count"),
@@ -299,6 +326,11 @@ TEXTS["adult_delete_notice"] = TextSpec(
     "adult_delete_notice", "اعلان حذف فایل ۱۸+", "<blockquote>این فایل بعد از {time} ثانیه حذف می‌شود.</blockquote>",
     "general", ("time",), sample={"time": "۱۰"},
 )
+TEXTS["adult_search_results"] = TextSpec("adult_search_results", "نتایج جست‌وجو",
+                                       "نتایج جست‌وجو · صفحهٔ {page} از {total}", "general",
+                                       ("page", "total"), sample={"page": "۱", "total": "۴"})
+TEXTS["adult_handoff_unavailable"] = TextSpec("adult_handoff_unavailable", "خطای ربات دوم",
+                                            "ربات دوم در دسترس نیست. از مدیر بخواهید تنظیم آن را بررسی کند.", "general")
 TEXTS["adult_delete_failed"] = TextSpec("adult_delete_failed", "حذف لینک ۱۸+ ناموفق",
                                        "برای ادامه باید ربات اجازهٔ حذف لینک را داشته باشد.", "general")
 

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from ..config import Config
@@ -15,6 +17,10 @@ from .gallery import gallery_download
 from .media import DownloadError, MediaFile, finalize, tag_music
 from .spotify import SpotifyTrack, download_bytes, fetch_spotify
 from .ytdlp import ProgressCallback, YtDlp
+
+if TYPE_CHECKING:
+    from .handoff import AdultHandoff
+    from .radio import Radio
 
 _INSTAGRAM_CONTENT = {"p", "reel", "reels", "tv", "stories", "share"}
 
@@ -45,9 +51,15 @@ class Plan:
 class Downloader:
     def __init__(self, config: Config) -> None:
         self.config = config
+        self.handoff: AdultHandoff | None = None
+        self.radio: Radio | None = None
         self.cookies = CookiePool(config)
         self.ytdlp = YtDlp(config, self.cookies)
         self.semaphore = asyncio.Semaphore(config.max_concurrent_downloads)
+        self.inspections = asyncio.Semaphore(1)
+        self.catalog_lock = asyncio.Lock()
+        self.catalog_next_request = 0.0
+        self.youtube_cooldown = 0.0
         self.gallery_root = config.database_path.parent / "galleries"
         self.gallery_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         config.download_dir.mkdir(parents=True, exist_ok=True)
@@ -55,6 +67,8 @@ class Downloader:
     # ---- workdirs ----------------------------------------------------------
 
     def new_workdir(self) -> Path:
+        if shutil.disk_usage(self.config.download_dir).free < 64 * 1024 * 1024:
+            raise DownloadError("err_disk_space")
         path = self.config.download_dir / uuid.uuid4().hex
         path.mkdir(parents=True)
         return path
@@ -65,7 +79,9 @@ class Downloader:
 
     def cleanup_all(self) -> None:
         for child in self.config.download_dir.iterdir():
-            if child.is_dir() and child != self.gallery_root:
+            if child.is_dir() and not child.is_symlink() and len(child.name) == 32 and all(
+                char in "0123456789abcdef" for char in child.name
+            ):
                 shutil.rmtree(child, ignore_errors=True)
 
     # ---- planning ----------------------------------------------------------
@@ -169,7 +185,8 @@ class Downloader:
                                           limit=limit, cookie=cookie)
 
         service = job.cookies_service or job.platform.value
-        if urlparse(job.url).path.startswith("/stories/") and job.platform is Platform.INSTAGRAM:
+        if (not job.cookies_service and job.platform is Platform.INSTAGRAM
+                and urlparse(job.url).path.startswith("/stories/")):
             service = "instagram_stories" if self.cookies.paths("instagram_stories") else service
         return await self.cookies.attempt(service, run)
 
@@ -210,16 +227,22 @@ class Downloader:
 
         files: list[MediaFile] = []
         error: DownloadError | None = None
-        for site in ("youtube", "soundcloud"):  # SoundCloud if YouTube is blocked/missing
+        sites = ("soundcloud", "youtube") if time.monotonic() < self.youtube_cooldown else ("youtube", "soundcloud")
+        for site in sites:
             for source in await self.ytdlp.search_songs(track.search_query, track.duration, site,
                                                         title=track.title, artist=track.artists):
                 try:
                     files = await self.ytdlp.download(source, site, workdir, audio=True,
                                                       progress=progress,
                                                       preserve_audio=self.config.music_keep_format)
+                    if site == "youtube":
+                        self.youtube_cooldown = 0.0
                     break
                 except DownloadError as exc:
                     error = error or exc
+                    if site == "youtube" and exc.key in {"err_yt_login", "err_yt_blocked"}:
+                        self.youtube_cooldown = time.monotonic() + 900
+                        break
             if files:
                 break
         if not files:

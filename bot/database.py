@@ -51,7 +51,29 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     paused      INTEGER NOT NULL DEFAULT 0,
     seen        TEXT NOT NULL DEFAULT '',
     next_check  INTEGER NOT NULL DEFAULT 0,
+    revision    INTEGER NOT NULL DEFAULT 0,
     UNIQUE (owner,chat,thread,service,account)
+);
+CREATE TABLE IF NOT EXISTS download_queue (
+    id          INTEGER PRIMARY KEY,
+    lane        TEXT NOT NULL,
+    owner       INTEGER NOT NULL UNIQUE,
+    chat        INTEGER NOT NULL,
+    message     INTEGER NOT NULL,
+    payload     TEXT NOT NULL,
+    created     INTEGER NOT NULL,
+    state       TEXT NOT NULL DEFAULT 'queued'
+);
+CREATE TABLE IF NOT EXISTS quality_menus (
+    token       TEXT PRIMARY KEY,
+    payload     TEXT NOT NULL,
+    expires     REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS recent_errors (
+    id          INTEGER PRIMARY KEY,
+    platform    TEXT NOT NULL,
+    reason      TEXT NOT NULL,
+    created     INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS timings (
     id          INTEGER PRIMARY KEY,
@@ -65,7 +87,17 @@ CREATE TABLE IF NOT EXISTS timed_deletes (
     message     INTEGER NOT NULL,
     expires     REAL NOT NULL,
     attempts    INTEGER NOT NULL DEFAULT 0,
+    bot_id      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (chat, message)
+);
+CREATE TABLE IF NOT EXISTS adult_handoffs (
+    token       TEXT PRIMARY KEY,
+    owner       INTEGER NOT NULL,
+    chat        INTEGER NOT NULL,
+    message     INTEGER NOT NULL,
+    payload     TEXT NOT NULL,
+    expires     REAL NOT NULL,
+    state       TEXT NOT NULL DEFAULT 'pending'
 );
 CREATE TABLE IF NOT EXISTS shares (
     token       TEXT PRIMARY KEY,
@@ -100,6 +132,11 @@ class Database:
         self._db = await aiosqlite.connect(self.path)
         await self._db.execute("PRAGMA journal_mode=WAL")
         await self._db.executescript(SCHEMA)
+        for table, field in (("subscriptions", "revision"), ("timed_deletes", "bot_id")):
+            async with self._db.execute(f"PRAGMA table_info({table})") as cursor:
+                columns = {row[1] for row in await cursor.fetchall()}
+            if field not in columns:
+                await self._db.execute(f"ALTER TABLE {table} ADD COLUMN {field} INTEGER NOT NULL DEFAULT 0")
         await self._db.commit()
 
     async def close(self) -> None:
@@ -208,6 +245,21 @@ class Database:
         )
         await self.db.commit()
 
+    async def save_quality_menu(self, token: str, payload: dict) -> None:
+        await self.db.execute("INSERT OR REPLACE INTO quality_menus VALUES (?, ?, ?)",
+                              (token, json.dumps(payload), time.time() + 3600))
+        await self.db.commit()
+
+    async def load_quality_menu(self, token: str) -> dict | None:
+        async with self.db.execute("SELECT payload FROM quality_menus WHERE token=? AND expires>?",
+                                   (token, time.time())) as cursor:
+            row = await cursor.fetchone()
+        return json.loads(row[0]) if row else None
+
+    async def delete_quality_menu(self, token: str) -> None:
+        await self.db.execute("DELETE FROM quality_menus WHERE token=?", (token,))
+        await self.db.commit()
+
     async def gallery_set(self, token: str, state: dict, expires: float) -> None:
         await self.db.execute("INSERT OR REPLACE INTO galleries VALUES (?, ?, ?)",
                               (token, json.dumps(state, ensure_ascii=False), expires))
@@ -260,6 +312,54 @@ class Database:
         await self.db.execute("DELETE FROM administrators WHERE user_id=?", (user_id,))
         await self.db.commit()
 
+    async def service_stats(self, days: int) -> list:
+        cutoff = int(time.time()) - days * 86400
+        async with self.db.execute(
+            "SELECT platform, SUM(success), COUNT(*) FROM downloads WHERE created_at>=? "
+            "GROUP BY platform ORDER BY COUNT(*) DESC", (cutoff,),
+        ) as cur:
+            return await cur.fetchall()
+
+    async def active_since(self, days: int) -> int:
+        async with self.db.execute("SELECT COUNT(*) FROM users WHERE last_seen>=?",
+                                   (int(time.time()) - days * 86400,)) as cur:
+            row = await cur.fetchone()
+        return row[0]
+
+    async def has_pending_download(self, owner: int) -> bool:
+        async with self.db.execute("SELECT 1 FROM download_queue WHERE owner=?", (owner,)) as cur:
+            return await cur.fetchone() is not None
+
+    async def queue_counts(self) -> dict[str, int]:
+        async with self.db.execute("SELECT state, COUNT(*) FROM download_queue GROUP BY state") as cur:
+            return dict(await cur.fetchall())
+
+    async def record_error(self, platform: str, reason: str) -> None:
+        await self.db.execute("INSERT INTO recent_errors (platform,reason,created) VALUES (?,?,?)",
+                              (platform, reason, int(time.time())))
+        await self.db.execute("DELETE FROM recent_errors WHERE id NOT IN "
+                              "(SELECT id FROM recent_errors ORDER BY id DESC LIMIT 20)")
+        await self.db.commit()
+
+    async def recent_errors(self) -> list:
+        async with self.db.execute(
+            "SELECT platform,reason,created FROM recent_errors ORDER BY id DESC LIMIT 10"
+        ) as cur:
+            return await cur.fetchall()
+
+    async def revoke_admin_tree(self, user_id: int) -> int:
+        async with self.db.execute(
+            """DELETE FROM administrators WHERE user_id IN (
+                 WITH RECURSIVE descendants(id) AS (
+                   SELECT ? UNION SELECT a.user_id FROM administrators a
+                   JOIN descendants d ON a.granted_by=d.id
+                 ) SELECT id FROM descendants
+               ) RETURNING user_id""", (user_id,),
+        ) as cur:
+            removed = len(await cur.fetchall())
+        await self.db.commit()
+        return removed
+
     async def record_speed(self, platform: str, size: int, preparation: float, upload: float) -> None:
         if size < 512 * 1024:
             return
@@ -271,9 +371,10 @@ class Database:
         )
         await self.db.commit()
 
-    async def speed_samples(self) -> list:
+    async def speed_samples(self, platform: str | None = None) -> list:
         async with self.db.execute(
-            "SELECT platform, bytes, prep, upload FROM timings ORDER BY id DESC LIMIT 25"
+            "SELECT platform, bytes, prep, upload FROM timings WHERE (? IS NULL OR platform=?) "
+            "ORDER BY id DESC LIMIT ?", (platform, platform, 25 if platform is None else 10)
         ) as cursor:
             return await cursor.fetchall()
 
@@ -293,7 +394,7 @@ class Database:
         await self.db.execute("DELETE FROM shares WHERE expires<=?", (now,))
         await self.db.commit()
 
-    async def schedule_delete(self, chat: int, message: int, expires: float) -> None:
-        await self.db.execute("INSERT OR IGNORE INTO timed_deletes (chat,message,expires) VALUES (?, ?, ?)",
-                              (chat, message, expires))
+    async def schedule_delete(self, chat: int, message: int, expires: float, bot_id: int = 0) -> None:
+        await self.db.execute("INSERT OR IGNORE INTO timed_deletes (chat,message,expires,bot_id) VALUES (?, ?, ?, ?)",
+                              (chat, message, expires, bot_id))
         await self.db.commit()

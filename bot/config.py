@@ -42,6 +42,8 @@ class Config:
     music_keep_format: bool = False
     enable_bot_updates: bool = False
     radio_targets: dict[int, str] = field(default_factory=dict, repr=False)
+    local_api_shared_files: bool = False
+    adult_bot_token: str | None = field(default=None, repr=False)
 
     def proxy_for(self, platform: str) -> str | None:
         specific = self.youtube_proxy if platform.startswith("youtube") else self.gallery_proxy
@@ -81,6 +83,7 @@ def load_config() -> Config:
     # The public Bot API accepts uploads up to 50 MB; a local Bot API server up to 2000 MB.
     default_limit = 2000 if api_server else 50
     max_mb = int(os.getenv("MAX_FILE_SIZE_MB", "").strip() or default_limit)
+    concurrency = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3"))
 
     try:
         radio_targets = json.loads(os.getenv("RADIO_TARGETS", "").strip() or "{}")
@@ -97,7 +100,7 @@ def load_config() -> Config:
         force_join_channels=_parse_channels(os.getenv("FORCE_JOIN_CHANNELS", "")),
         bot_api_server=api_server,
         max_file_size=max_mb * MB,
-        max_concurrent_downloads=int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3")),
+        max_concurrent_downloads=max(1, min(8, concurrency)),
         max_playlist_items=int(os.getenv("MAX_PLAYLIST_ITEMS", "10")),
         download_dir=Path(os.getenv("DOWNLOAD_DIR", "downloads")).resolve(),
         database_path=Path(os.getenv("DATABASE_PATH", "data/bot.db")).resolve(),
@@ -111,4 +114,6 @@ def load_config() -> Config:
         music_keep_format=_bool(os.getenv("MUSIC_KEEP_FORMAT"), False),
         gallery_proxy=os.getenv("GALLERY_PROXY", "").strip() or None,
         cache_enabled=_bool(os.getenv("CACHE_ENABLED"), True),
+        local_api_shared_files=bool(api_server) and _bool(os.getenv("LOCAL_API_SHARED_FILES"), False),
+        adult_bot_token=os.getenv("ADULT_SECOND_BOT_TOKEN", "").strip() or None,
     )

@@ -15,6 +15,7 @@ import io
 import logging
 
 from aiogram import Bot, F
+from aiogram.filters import Command
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -322,6 +323,13 @@ def layout_help(design: Design, kbd: str) -> str:
 # --------------------------------------------------------------------------- #
 #  button presses                                                              #
 # --------------------------------------------------------------------------- #
+
+@router.message(Command("customize"))
+async def customize_command(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    text, markup = home_view()
+    await message.answer(text, reply_markup=markup)
+
 
 @router.callback_query(F.data.startswith("ds|"))
 async def on_design(callback: CallbackQuery, bot: Bot, design: Design,

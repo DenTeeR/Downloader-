@@ -22,6 +22,7 @@ from ..services.music import Catalog, MusicCatalog
 from ..ui import Btn, Design
 from ..utils import TTLStore, fa, truncate
 from .download import active_users, react, report_error, run_plan
+from .radio import allowed as radio_allowed, open_panel
 
 router = Router(name="music")
 PAGE_SIZE = 8
@@ -45,6 +46,7 @@ class Menu:
     stop: asyncio.Event | None = None
     pending: list[Job] = field(default_factory=list)
     pending_zip: bool = False
+    radio: bool = False
 
 
 menus: TTLStore[Menu] = TTLStore(ttl=86400)
@@ -69,6 +71,11 @@ def render(menu: Menu, token: str, design: Design):
         buttons["cancel"] = Btn(callback=prefix + "cancel")
     elif menu.catalog.batch and sum(bool(choice.job) for choice in choices) > 1:
         buttons.update({action: Btn(callback=prefix + action) for action in ("all", "select", "zip")})
+    if menu.radio and any(choice.job for choice in choices):
+        if menu.selected:
+            buttons["radio"] = Btn(callback=prefix + "radio")
+        elif menu.selected is None:
+            buttons["radio"] = Btn(callback=prefix + "radio")
     if menu.pending:
         buttons["continue"] = Btn(callback=prefix + "continue", params={"count": fa(len(menu.pending))})
     items = [
@@ -103,11 +110,11 @@ async def show_catalog(status: StatusMessage, menu: Menu, token: str) -> None:
     await status.set(text, keyboard)
 
 
-async def open_catalog(status: StatusMessage, catalog: Catalog, owner: int) -> None:
+async def open_catalog(status: StatusMessage, catalog: Catalog, owner: int, *, radio: bool = False) -> None:
     if not catalog.choices:
         await status.show("music_empty")
         return
-    menu = Menu(catalog, owner, status.chat_id, status.message_id, status.thread_id)
+    menu = Menu(catalog, owner, status.chat_id, status.message_id, status.thread_id, radio=radio)
     token = menus.put(menu)
     await show_catalog(status, menu, token)
 
@@ -124,7 +131,7 @@ async def search_music(message: Message, command: CommandObject, bot: Bot, db: D
     user = message.from_user
     if not user or user.is_bot:
         return
-    if user.id in active_users:
+    if await db.has_pending_download(user.id) or user.id in active_users:
         await message.reply(design.text("busy"))
         return
     active_users.add(user.id)
@@ -135,7 +142,9 @@ async def search_music(message: Message, command: CommandObject, bot: Bot, db: D
         await react(message, db, music=True)
         async with downloader.semaphore:
             catalog = await MusicCatalog(downloader).search(query, artist=command.command == "spotify")
-        await open_catalog(status, catalog, user.id)
+        await open_catalog(status, catalog, user.id, radio=bool(
+            downloader.radio and message.chat.id in downloader.radio.stations
+        ))
     except DownloadError as exc:
         await report_error(bot, config, status, exc, db=db)
     finally:
@@ -236,7 +245,7 @@ async def music_callback(callback: CallbackQuery, bot: Bot, config: Config, db: 
             menu.stop.set()
         await callback.answer()
         return
-    if menu.busy or menu.owner in active_users:
+    if await db.has_pending_download(menu.owner) or menu.busy or menu.owner in active_users:
         await callback.answer(design.text("busy_alert"), show_alert=True)
         return
 
@@ -264,6 +273,16 @@ async def music_callback(callback: CallbackQuery, bot: Bot, config: Config, db: 
             menu.selected = None
         elif action == "continue":
             jobs, use_zip = menu.pending, menu.pending_zip
+        elif action == "radio" and menu.radio and downloader.radio and await radio_allowed(
+            menu.owner, menu.chat, bot, db, config
+        ):
+            choices = (menu.catalog.choices[i] for i in sorted(menu.selected)) if menu.selected is not None else menu.catalog.choices
+            jobs = [choice.job for choice in choices if choice.job][:BATCH_LIMIT]
+            if jobs and downloader.radio.add(menu.chat, jobs):
+                await open_panel(message, bot, design, downloader.radio, menu.chat)
+            elif jobs:
+                await status.show("radio_full")
+            return
         elif action in {"send", "all", "zip"}:
             if action == "send":
                 indices = sorted(menu.selected or ())

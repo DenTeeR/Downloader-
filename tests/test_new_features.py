@@ -123,13 +123,20 @@ def test_signed_backups_restore_and_rebaseline(config, tmp_path):
     asyncio.run(setup())
     out = tmp_path / "archive"
     out.mkdir()
+    jar = config.cookies_dir / "instagram" / "sample.txt"
+    jar.parent.mkdir(parents=True)
+    jar.write_text("original cookie")
     archive = create_backup(config, out)
+    jar.write_text("changed cookie")
     with sqlite3.connect(config.database_path) as db:
         db.execute("UPDATE settings SET value='new value' WHERE key='setting'")
-    wrong = replace(config, bot_token="123456:different-secret")
+    wrong = replace(config, database_path=tmp_path / "other-install" / "bot.db")
     with pytest.raises(BackupError):
         restore(wrong, archive)
-    previous = restore(config, archive)
+    # Backups follow the installation's signing key across a Telegram token rotation.
+    previous = restore(replace(config, bot_token="123456:different-secret"), archive)
+    assert jar.read_text() == "original cookie"
+    assert (previous.with_suffix(".cookies") / "instagram" / jar.name).read_text() == "changed cookie"
     with sqlite3.connect(previous) as db:
         assert db.execute("SELECT value FROM settings WHERE key='setting'").fetchone()[0] == "new value"
     with sqlite3.connect(config.database_path) as db:
@@ -169,6 +176,11 @@ def test_zip_packages_respect_limit(tmp_path):
 
 
 def test_group_gallery_and_music_commands_use_normal_dispatch(config, monkeypatch):
+    from functools import partial
+
+    from bot.handlers.download import process_ticket
+    from bot.services.queue import DownloadQueue
+
     async def exercise():
         db = Database(config.database_path)
         await db.connect()
@@ -228,9 +240,15 @@ def test_group_gallery_and_music_commands_use_normal_dispatch(config, monkeypatc
         base_url = f"http://127.0.0.1:{runner.addresses[0][1]}"
         session = AiohttpSession(api=TelegramAPIServer.from_base(base_url, is_local=True))
         bot = Bot(config.bot_token, session=session, default=DefaultBotProperties(parse_mode="HTML"))
+        force_join = ForceJoinMiddleware(config, db)
+        queue = DownloadQueue(db)
         dispatcher = Dispatcher(db=db, downloader=downloader, config=config, design=design,
-                                bot_username="fixture_bot", force_join=ForceJoinMiddleware(config, db))
+                                bot_username="fixture_bot", force_join=force_join, download_queue=queue)
         dispatcher.include_router(setup_routers())
+        worker = asyncio.create_task(queue.work("media", partial(
+            process_ticket, bot=bot, config=config, db=db, design=design, downloader=downloader,
+            force_join=force_join, bot_username="fixture_bot",
+        )))
 
         def msg(text, message_id):
             return {"message_id": message_id, "date": 1, "chat": chat, "from": person,
@@ -242,6 +260,9 @@ def test_group_gallery_and_music_commands_use_normal_dispatch(config, monkeypatc
 
         try:
             await feed({"message": msg("https://x.com/member/status/123", 1)})
+            async with asyncio.timeout(5):
+                while await db.has_pending_download(person["id"]):
+                    await asyncio.sleep(.01)
             assert [method for method, _ in requests].count("sendPhoto") == 1
             assert next(fields for method, fields in requests if method == "sendPhoto")["message_thread_id"] == "123"
             first = next(record for record in records.values() if "photo" in record)
@@ -268,6 +289,8 @@ def test_group_gallery_and_music_commands_use_normal_dispatch(config, monkeypatc
             await feed({"message": msg("/download@some_other_bot https://x.com/member/status/123", 3)})
             assert len(requests) == before
         finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
             await bot.session.close()
             await db.close()
             await runner.cleanup()
@@ -351,3 +374,287 @@ def test_host_update_request_is_bound_to_owner_message_and_time(config):
     request["created"] -= 601
     request["signature"] = signature(request, config.bot_token)
     assert not verified(request, config.bot_token, {20})
+
+
+
+def test_download_queue_recovers_only_unclaimed_jobs(config):
+    from bot.services.queue import DownloadQueue
+
+    async def exercise():
+        first = Database(config.database_path)
+        await first.connect()
+        queue = DownloadQueue(first)
+        assert await queue.enqueue("media", 20, -123, 80, {"url": "one"}) == "queued"
+        assert await queue.enqueue("inspect", 20, -123, 81, {"url": "duplicate"}) == "busy"
+        assert await queue.enqueue("inspect", 21, -123, 82, {"url": "two"}) == "queued"
+        assert (await queue.claim("media"))[1:4] == (20, -123, 80)
+        await first.close()
+
+        restarted = Database(config.database_path)
+        await restarted.connect()
+        try:
+            queue = DownloadQueue(restarted)
+            assert [(chat, message) for chat, message, _ in await queue.recover()] == [(-123, 80)]
+            assert await queue.claim("media") is None
+            assert (await queue.claim("inspect"))[1:4] == (21, -123, 82)
+        finally:
+            await restarted.close()
+
+    asyncio.run(exercise())
+
+
+def test_radio_keeps_pending_jobs_and_playback_mode(config):
+    address = "rtmps://example.rtmp.t.me/s/fixture_key"
+    downloader = Downloader(config)
+    bot_radio = Radio({}, downloader, persistent=True)
+    bot_radio.configure(-1000, address)
+    track = Job(Platform.YOUTUBE, "https://youtu.be/abcdefghijk", "radio-test", audio=True)
+    assert bot_radio.add(-1000, [track])
+    station = bot_radio.stations[-1000]
+    station.mode = "repeat_all"
+    station.current = station.take_next()
+    station.on_change()
+
+    restarted = Radio({}, downloader, persistent=True)
+    assert restarted.targets[-1000] == address
+    assert restarted.stations[-1000].mode == "repeat_all"
+    assert restarted.stations[-1000].queue[0] == track
+    assert oct((restarted.directory / "key--1000.json").stat().st_mode & 0o777) == "0o600"
+
+
+def test_tikporn_parser_only_reads_the_requested_video(tmp_path):
+    import httpx
+
+    from bot.services.tikporn import PlayerPage, format_info
+
+    page = PlayerPage("410")
+    page.feed("""
+      <title>Neutral test</title>
+      <video poster="https://image-cdn.tik.porn/video/set/411/poster.jpg">
+        <source src="https://video-cdn.tik.porn/wrong.mp4">
+      </video>
+      <video poster="https://image-cdn.tik.porn/video/set/410/poster.jpg">
+        <source src="https://video-cdn.tik.porn/fixture.mp4?exp=1">
+        <source src="https://other.invalid/foreign.mp4">
+      </video>
+    """)
+    assert page.sources == ["https://video-cdn.tik.porn/fixture.mp4?exp=1"]
+
+    path = tmp_path / "fixture.mp4"
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                    "-i", "color=c=blue:s=240x426:r=5:d=1", "-f", "lavfi", "-i",
+                    "sine=frequency=440:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", str(path)], check=True)
+    raw = path.read_bytes()
+    packets = []
+
+    def fixture(request):
+        start, stop = map(int, request.headers["Range"].removeprefix("bytes=").split("-"))
+        stop = min(stop, len(raw) - 1)
+        packets.append((start, stop))
+        return httpx.Response(206, stream=httpx.ByteStream(raw[start:stop + 1]),
+                              headers={"Content-Range": f"bytes {start}-{stop}/{len(raw)}"})
+
+    with httpx.Client(transport=httpx.MockTransport(fixture)) as client:
+        info = format_info(client, page.sources[0])
+    assert info["height"] == 240
+    assert info["acodec"] == "mp4a"
+    assert 0.8 <= info["duration"] <= 1.2
+    assert sum(stop - start + 1 for start, stop in packets) < len(raw)
+
+
+def test_native_search_requires_official_host_and_canonical_video():
+    from bot.services.adult_catalog import SearchPage, query_from_link
+
+    assert query_from_link(Platform.XNXX, "https://www.xnxx.com/search/test%20fixture") == "test fixture"
+    assert query_from_link(Platform.XVIDEOS, "https://www.xvideos.com/?k=test+fixture") == "test fixture"
+    assert query_from_link(Platform.XVIDEOS, "https://www.xvideos.com.invalid/?k=x") is None
+    page = SearchPage("https://www.xvideos.com", Platform.XVIDEOS)
+    page.feed("""<a href="/video.abc/example">Example</a>
+      <a href="https://example.invalid/video.abc/example">Other domain</a>""")
+    assert list(page.entries.values()) == ["Example"]
+
+
+def test_host_update_recovers_previous_checkout_after_failed_health(tmp_path, monkeypatch):
+    from bot.services.updates import PENDING, Maintenance
+
+    source = tmp_path / "upstream"
+    checkout = tmp_path / "installed"
+    source.mkdir()
+
+    def git(root, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+            cwd=root, text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+
+    git(source, "init", "-b", "main")
+    tracked = source / "app"
+    tracked.write_text("before")
+    git(source, "add", "app")
+    git(source, "commit", "-m", "old code")
+    old = git(source, "rev-parse", "HEAD")
+    git(tmp_path, "clone", str(source), str(checkout))
+    tracked.write_text("after")
+    git(source, "commit", "-am", "new code")
+    (checkout / ".install-mode").write_text("INSTALL_MODE=native")
+    data = checkout / "data"
+    data.mkdir()
+    with sqlite3.connect(data / "bot.db") as db:
+        db.execute("CREATE TABLE fixture (value)")
+        db.execute("INSERT INTO fixture VALUES ('old data')")
+    maintenance = Maintenance(checkout)
+    started = []
+
+    def start():
+        started.append((checkout / "app").read_text())
+        if len(started) == 1:
+            with sqlite3.connect(data / "bot.db") as db:
+                db.execute("UPDATE fixture SET value='migration'")
+            raise RuntimeError("health check failed")
+
+    monkeypatch.setattr(maintenance, "start", start)
+    monkeypatch.setattr(maintenance, "stop", lambda: None)
+    monkeypatch.setattr(maintenance, "build", lambda: None)
+    with pytest.raises(RuntimeError, match="health check"):
+        maintenance.update({"id": "a" * 32})
+    assert (maintenance.private / PENDING).is_file()
+    maintenance.recover()
+    assert started == ["after", "before"]
+    assert git(checkout, "rev-parse", "HEAD") == old
+    assert git(checkout, "symbolic-ref", "--short", "HEAD") == "main"
+    with sqlite3.connect(data / "bot.db") as db:
+        assert db.execute("SELECT value FROM fixture").fetchone()[0] == "old data"
+    assert not (maintenance.private / PENDING).exists()
+
+
+def test_second_bot_delivers_once_to_the_original_account(config, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+
+    from bot.services.handoff import AdultHandoff
+
+    async def exercise():
+        db = Database(config.database_path)
+        await db.connect()
+        try:
+            await db.set_setting("adult:pornhub", "on")
+            await db.set_setting("adult:handoff", "on")
+            bot = SimpleNamespace(id=71)
+            delivery = AdultHandoff(bot, bot, "fixturebot", db, config, ForceJoinMiddleware(config, db))
+            urls = []
+            uploads = []
+
+            class Status:
+                chat_id, message_id, is_caption, keep = -100, 100, False, False
+
+                async def set(self, text, buttons):
+                    urls.append(buttons.inline_keyboard[0][0].url)
+
+            async def upload(bot, chat, item, caption, reply):
+                uploads.append(chat)
+                return SimpleNamespace(chat=SimpleNamespace(id=chat), message_id=900)
+            monkeypatch.setattr("bot.services.handoff.send_single", upload)
+
+            async def message(user):
+                async def answer(text):
+                    pass
+                return SimpleNamespace(from_user=SimpleNamespace(id=user),
+                                       chat=SimpleNamespace(type="private", id=user), answer=answer)
+
+            neutral = tmp_path / "fixture.mp4"
+            neutral.write_bytes(b"fixture")
+            status = Status()
+            await delivery.offer(MediaFile(neutral, "video"), status, 20, "pornhub", "Neutral", True, 30)
+            token = parse_qs(urlsplit(urls[0]).query)["start"][0]
+            args = SimpleNamespace(args=token)
+            await delivery.claim(await message(21), args)
+            await asyncio.gather(delivery.claim(await message(20), args), delivery.claim(await message(20), args))
+            assert uploads == [20]
+            assert status.keep
+            assert not (delivery.root / token).exists()
+            async with db.db.execute("SELECT bot_id FROM timed_deletes WHERE message=900") as cur:
+                assert await cur.fetchone() == (71,)
+        finally:
+            await db.close()
+
+    asyncio.run(exercise())
+
+
+def test_youtube_quality_menu_is_restorable_and_keeps_message_identity(config, monkeypatch):
+    from types import SimpleNamespace
+
+    from bot.handlers.download import show_youtube_menu, youtube_request, youtube_requests
+    from bot.progress import StatusMessage
+
+    async def exercise():
+        db = Database(config.database_path)
+        await db.connect()
+        try:
+            design = Design(db)
+            downloader = Downloader(config)
+            url = "https://www.youtube.com/watch?v=abcdefghijk"
+            edits = []
+
+            class Telegram:
+                async def edit_message_media(self, **kwargs):
+                    edits.append(kwargs)
+
+            async def extract(*args, **kwargs):
+                return {"id": "abcdefghijk", "title": "Neutral sample", "webpage_url": url,
+                        "duration": 12, "formats": [
+                            {"vcodec": "avc1", "acodec": "aac", "height": 2160, "filesize": 4096},
+                        ]}
+            monkeypatch.setattr(downloader.ytdlp, "extract", extract)
+            bot = Telegram()
+            status = StatusMessage(bot, design, -100, 345, thread_id=27, service="youtube")
+            source = SimpleNamespace(chat=SimpleNamespace(id=-100), from_user=SimpleNamespace(id=20),
+                                     message_id=100, message_thread_id=27)
+            await show_youtube_menu(source, bot, status, url, config, design, downloader, db=db)
+            assert edits[0]["message_id"] == 345
+            rows = edits[0]["reply_markup"].inline_keyboard
+            token = next(action.callback_data.split("|")[1] for row in rows for action in row if
+                         action.callback_data.endswith("|v2160"))
+            youtube_requests.pop(token)
+            menu = youtube_request(await db.load_quality_menu(token))
+            assert menu.menu_id == 345 and menu.thread_id == 27 and menu.user_id == 20
+            assert menu.qualities == {2160: 4096}
+        finally:
+            await db.close()
+
+    asyncio.run(exercise())
+
+
+def test_beeg_playback_uses_numeric_api_id_and_rejects_foreign_manifest(monkeypatch):
+    from yt_dlp.utils import ExtractorError
+
+    from bot.services.beeg import BeegPlaybackIE
+
+    plugin = BeegPlaybackIE()
+    addresses = []
+    response = ["/asset/master.m3u8"]
+
+    def read_json(url, video_id, **kwargs):
+        addresses.append(url)
+        assert kwargs["headers"]["Origin"] == "https://beeg.com"
+        return {"file": {"id": "12", "stuff": {"sf_name": "Neutral sample"}, "fl_duration": 5},
+                "fc_facts": [{"fc_thumbs": [2]}]}
+
+    def read_page(url, video_id, **kwargs):
+        addresses.append(url)
+        return response[0]
+
+    def read_playlist(url, video_id, **kwargs):
+        assert url == "https://video.externulls.com/asset/master.m3u8"
+        return [{"height": 360}]
+
+    monkeypatch.setattr(plugin, "_download_json", read_json)
+    monkeypatch.setattr(plugin, "_download_webpage", read_page)
+    monkeypatch.setattr(plugin, "_extract_m3u8_formats", read_playlist)
+    result = plugin._real_extract("https://www.beeg.com/-0012")
+    assert result["id"] == "0012"
+    assert result["thumbnail"] == "https://thumbs.externulls.com/videos/12/2.webp?w=640"
+    assert all(address.endswith("/12") for address in addresses)
+    response[0] = "https://different.invalid/asset/master.m3u8"
+    with pytest.raises(ExtractorError):
+        plugin._real_extract("https://www.beeg.com/-0012")

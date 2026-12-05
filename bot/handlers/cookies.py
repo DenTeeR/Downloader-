@@ -13,6 +13,7 @@ from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 
 from aiogram import Bot, F
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, Message
@@ -87,6 +88,13 @@ def platform_view(pool: CookiePool, platform: str, owner: int):
                      button("🗑 حذف", f"ck|ask|{token}", "danger")])
     rows.append([button("🔙 بازگشت", "ck|home")])
     return PLATFORMS[platform], InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(Command("cookies"))
+async def cookies_command(message: Message, downloader: Downloader, state: FSMContext) -> None:
+    await state.clear()
+    text, markup = status_view(downloader.cookies)
+    await message.answer(text, reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith("ck|"))

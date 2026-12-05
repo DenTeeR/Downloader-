@@ -18,20 +18,23 @@ router = Router(name="shares")
 
 
 async def offer_share(message: Message, bot: Bot, db: Database, design: Design,
-                      keyboard: InlineKeyboardMarkup | None) -> None:
+                      keyboard: InlineKeyboardMarkup | None,
+                      extra: InlineKeyboardButton | None = None) -> None:
     if not message.audio:
         return
-    bot_user = await bot.me()
-    if not bot_user.supports_inline_queries:
+    row = [extra] if extra else []
+    if (await bot.me()).supports_inline_queries:
+        token = secrets.token_urlsafe(12)
+        await db.save_share(token, message.audio.file_id, time.time() + 90 * 86400)
+        row.append(InlineKeyboardButton(
+            text=design.text("music_share"), switch_inline_query_chosen_chat=SwitchInlineQueryChosenChat(
+                query=f"s:{token}", allow_user_chats=True, allow_group_chats=True,
+            ),
+        ))
+    if not row:
         return
-    token = secrets.token_urlsafe(12)
-    await db.save_share(token, message.audio.file_id, time.time() + 90 * 86400)
     rows = list(keyboard.inline_keyboard) if keyboard else []
-    rows.append([InlineKeyboardButton(
-        text=design.text("music_share"), switch_inline_query_chosen_chat=SwitchInlineQueryChosenChat(
-            query=f"s:{token}", allow_user_chats=True, allow_group_chats=True,
-        ),
-    )])
+    rows.append(row)
     try:
         await message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     except TelegramAPIError:

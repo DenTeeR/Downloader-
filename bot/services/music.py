@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import re
+import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -53,6 +54,46 @@ class MusicCatalog:
         except (httpx.HTTPError, ValueError, AttributeError):
             return []
 
+    async def artist_spotify(self, name: str, deezer_id: str | None) -> str | None:
+        query = name.replace("\\", " ").replace('"', " ")
+        try:
+            async with self.downloader.catalog_lock:
+                await asyncio.sleep(max(0, self.downloader.catalog_next_request - time.monotonic()))
+                self.downloader.catalog_next_request = time.monotonic() + 1
+                async with httpx.AsyncClient(
+                    timeout=7, proxy=self.downloader.config.proxy_for("spotify"),
+                    headers={"User-Agent": "DownloaderBot/1.0 (https://github.com/DenTeeR/Downloader-)"},
+                ) as client:
+                    response = await client.get("https://musicbrainz.org/ws/2/artist/", params={
+                        "query": f'artist:"{query}"', "limit": 4, "fmt": "json",
+                    })
+                    matches = [item for item in response.raise_for_status().json().get("artists", [])
+                               if " ".join(str(item.get("name", "")).casefold().split())
+                               == " ".join(name.casefold().split())]
+                    if not deezer_id and len(matches) != 1:
+                        return None
+                    for artist in matches[:2]:
+                        ident = str(artist.get("id", ""))
+                        if not re.fullmatch(r"[a-f0-9-]{36}", ident):
+                            continue
+                        await asyncio.sleep(max(0, self.downloader.catalog_next_request - time.monotonic()))
+                        self.downloader.catalog_next_request = time.monotonic() + 1
+                        result = await client.get(
+                            f"https://musicbrainz.org/ws/2/artist/{ident}", params={"inc": "url-rels", "fmt": "json"},
+                        )
+                        resources = [row.get("url", {}).get("resource", "") for row in
+                                     result.raise_for_status().json().get("relations", [])]
+                        if deezer_id and not any(re.fullmatch(
+                            rf"https?://(?:www\.)?deezer\.com/(?:[a-z]{{2}}/)?artist/{deezer_id}/?", url
+                        ) for url in resources):
+                            continue
+                        for url in resources:
+                            if re.fullmatch(r"https://open\.spotify\.com/artist/[A-Za-z0-9]{22}/?", url):
+                                return url
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            return None
+        return None
+
     @staticmethod
     def track(row: dict, apple: bool = False) -> Choice | None:
         name = row.get("trackName" if apple else "title")
@@ -85,10 +126,20 @@ class MusicCatalog:
                 if isinstance(item, dict) and str(item.get("id", "")).isdigit()
                 and all(word in item.get("name", "").casefold() for word in key.split())
             ]
-            if artists:
-                best = max(artists, key=lambda item: (
-                    item["name"].casefold() == key, item.get("nb_fan") or 0))
-                return await self.collection(f"https://www.deezer.com/artist/{best['id']}")
+            best = max(artists, key=lambda item: (item["name"].casefold() == key, item.get("nb_fan") or 0),
+                       default=None)
+            spotify = await self.artist_spotify(best["name"] if best else query, str(best["id"]) if best else None)
+            if spotify:
+                try:
+                    catalog = await self.collection(spotify)
+                    if catalog.choices:
+                        return catalog
+                except DownloadError:
+                    pass
+            if best:
+                collection = await self.collection(f"https://www.deezer.com/artist/{best['id']}")
+                if collection.choices:
+                    return collection
             rows = await self.itunes(query)
             return Catalog(query, self.dedup(self.track(row, True) for row in rows), False)
 

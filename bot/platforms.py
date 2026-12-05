@@ -27,10 +27,11 @@ class Platform(str, Enum):
     XVIDEOS = "xvideos"
     YOUPORN = "youporn"
     EPORNER = "eporner"
+    TIKPORN = "tikporn"
 
 
 ADULT_PLATFORMS = (Platform.PORNHUB, Platform.BEEG, Platform.XNXX, Platform.XVIDEOS,
-                   Platform.YOUPORN, Platform.EPORNER)
+                   Platform.YOUPORN, Platform.EPORNER, Platform.TIKPORN)
 
 
 PLATFORM_LABELS = {
@@ -55,6 +56,7 @@ _DOMAINS: dict[Platform, tuple[str, ...]] = {
     Platform.TWITTER: ("x.com", "twitter.com"),
     Platform.DEEZER: ("deezer.com",),
     **{platform: (f"{platform.value}.com",) for platform in ADULT_PLATFORMS},
+    Platform.TIKPORN: ("tik.porn",),
 }
 
 # Short-link hosts that must be expanded before the URL can be processed.

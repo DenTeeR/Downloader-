@@ -26,6 +26,14 @@ async def adult_features(callback: CallbackQuery, db: Database) -> None:
         "admins": "فقط مدیران", "groups": "فعال در گروه", "delete_source": "حذف لینک ورودی",
         "delete:private": "حذف فایل در پی‌وی", "delete:groups": "حذف فایل در گروه",
     }
+    if action == "handoff":
+        await db.set_setting("adult:handoff", "off" if await db.get_setting("adult:handoff") == "on" else "on")
+    if action == "handoff_delay":
+        delays = (30, 60, 120, 300, 600)
+        current = int(await db.get_setting("adult:handoff_delay") or "120")
+        if current not in delays:
+            current = 120
+        await db.set_setting("adult:handoff_delay", str(delays[(delays.index(current) + 1) % len(delays)]))
     if action in flags or action in OPTIONS:
         key = f"adult:{action}"
         current = await db.get_setting(key) or ("on" if action in flags else "off")
@@ -48,15 +56,19 @@ async def adult_features(callback: CallbackQuery, db: Database) -> None:
         rows.append(row)
     delay = await db.get_setting("adult:delay") or str(DELAY[0])
     rows.append([button(f"⏱ زمان حذف · {delay} ثانیه", "adult|delay")])
+    handoff = await db.get_setting("adult:handoff") == "on"
+    handoff_delay = await db.get_setting("adult:handoff_delay") or "120"
+    rows.append([button(f"{'✅' if handoff else '❌'} ارسال با ربات دوم", "adult|handoff"),
+                 button(f"⏱ لینک · {handoff_delay} ثانیه", "adult|handoff_delay")])
     rows.append([button("🔙 بازگشت", "ft|home")])
     await show(callback, "🔞 <b>سرویس‌های ۱۸+</b>", InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-async def timed_deletes(bot: Bot, db: Database) -> None:
+async def timed_deletes(bot: Bot, db: Database, *, companion: bool = False) -> None:
     while True:
         async with db.db.execute(
-            "SELECT chat,message,attempts FROM timed_deletes WHERE expires<=? ORDER BY expires LIMIT 20",
-            (time.time(),)
+            "SELECT chat,message,attempts FROM timed_deletes WHERE bot_id=? AND expires<=? ORDER BY expires LIMIT 20",
+            (bot.id if companion else 0, time.time())
         ) as cursor:
             records = await cursor.fetchall()
         for chat, message, attempts in records:

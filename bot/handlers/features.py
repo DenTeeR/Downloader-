@@ -7,6 +7,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from ..database import Database
 from ..platforms import PLATFORM_LABELS
+from ..services.radio import Radio
 from ..ui.texts import GALLERY_PLATFORMS
 from .admin import admin_router, button
 from .design import show
@@ -26,17 +27,28 @@ async def feature_view(db: Database):
     checker_public = await db.get_setting("feature:checker_public") == "on"
     media = await db.get_setting("reaction:media") or "👾"
     music = await db.get_setting("reaction:music") or "🔥"
-    radio_public = await db.get_setting("feature:radio_public") == "on"
+    missing = await db.get_setting("reaction:missing") or "off"
+    invalid = await db.get_setting("reaction:invalid") or "off"
+    radio_access = await db.get_setting("feature:radio_access")
+    if not radio_access:
+        radio_access = "chat" if await db.get_setting("feature:radio_public") == "on" else "bot"
+    radio_access_label = {"bot": "مدیران ربات", "chat": "مدیران گروه", "everyone": "اعضا"}.get(radio_access, "مدیران ربات")
+    radio_enabled = await db.get_setting("feature:radio") != "off"
+    interval = await db.get_setting("checker:interval") or "5"
     rows = [
         [button(f"{'✅' if groups else '❌'} دانلود در گروه‌ها", "ft|groups"),
          button(f"{'✅' if reactions else '❌'} واکنش به لینک", "ft|reactions")],
         [button(f"واکنش لینک · {media}", "ft|emoji|media"),
          button(f"واکنش موسیقی · {music}", "ft|emoji|music")],
+        [button(f"پیام بدون لینک · {missing}", "ft|emoji|missing"),
+         button(f"لینک نامعتبر · {invalid}", "ft|emoji|invalid")],
         [button(f"{'✅' if posts else '❌'} پست‌های یوتیوب", "ft|youtube_posts"),
-         button(f"{'✅' if radio_public else '❌'} رادیو برای مدیران گروه", "ft|radio_public")],
+         button(f"{'✅' if radio_enabled else '❌'} رادیو", "ft|radio")],
+        [button(f"دسترسی رادیو · {radio_access_label}", "ft|radio_access")],
         [button("☑️ عضویت اجباری", "membership|home"), button("🔞 سرویس‌های ۱۸+", "adult|home")],
         [button(f"{'✅' if checkers else '❌'} چکرها", "ft|checkers"),
          button(f"{'✅' if checker_public else '❌'} چکر برای همه", "ft|checker_public")],
+        [button(f"فاصلهٔ چکر · {interval} دقیقه", "ft|interval")],
     ]
     for service, platform in PLATFORMS.items():
         mode = await gallery_mode(db, platform)
@@ -49,21 +61,39 @@ async def feature_view(db: Database):
 
 
 @router.callback_query(F.data.startswith("ft|"))
-async def features(callback: CallbackQuery, db: Database) -> None:
+async def features(callback: CallbackQuery, db: Database, radio: Radio | None = None) -> None:
     if not isinstance(callback.message, Message) or callback.message.chat.type != ChatType.PRIVATE:
         await callback.answer("این بخش را در پی‌وی باز کنید.", show_alert=True)
         return
     _, action, *args = (callback.data or "").split("|")
     service = args[0] if args else ""
     await callback.answer()
-    if action in {"groups", "reactions", "youtube_posts", "checkers", "checker_public", "radio_public"}:
+    if action in {"groups", "reactions", "youtube_posts", "checkers", "checker_public", "radio"}:
         key = f"feature:{action}"
-        default = "on" if action in {"groups", "reactions"} else "off"
+        default = "on" if action in {"groups", "reactions", "radio"} else "off"
         value = await db.get_setting(key) or default
         await db.set_setting(key, "off" if value == "on" else "on")
-    elif action == "emoji" and service in {"media", "music"}:
+        if action == "radio" and value == "on" and radio:
+            await radio.close()
+    elif action == "radio_access":
+        choices = ("bot", "chat", "everyone")
+        current = await db.get_setting("feature:radio_access")
+        if not current:
+            current = "chat" if await db.get_setting("feature:radio_public") == "on" else "bot"
+        await db.set_setting("feature:radio_access", choices[(choices.index(current) + 1) % len(choices)])
+    elif action == "interval":
+        choices = (1, 2, 5, 10, 15, 30, 60)
+        if service.isdecimal() and int(service) in choices:
+            await db.set_setting("checker:interval", service)
+        else:
+            rows = [[button(f"{n} دقیقه", f"ft|interval|{n}") for n in choices[start:start + 3]]
+                    for start in range(0, len(choices), 3)]
+            rows.append([button("🔙 بازگشت", "ft|home")])
+            await show(callback, "فاصلهٔ بررسی چکرها", InlineKeyboardMarkup(inline_keyboard=rows))
+            return
+    elif action == "emoji" and service in {"media", "music", "missing", "invalid"}:
         key = f"reaction:{service}"
-        value = await db.get_setting(key) or ("👾" if service == "media" else "🔥")
+        value = await db.get_setting(key) or {"media": "👾", "music": "🔥"}.get(service, "off")
         index = REACTIONS.index(value) if value in REACTIONS else 0
         await db.set_setting(key, REACTIONS[(index + 1) % len(REACTIONS)])
     elif action == "mode" and service in PLATFORMS:

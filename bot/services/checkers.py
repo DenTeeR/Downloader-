@@ -19,15 +19,17 @@ VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 
 def account(service: str, value: str) -> str | None:
     value = value.strip()
-    if service == "instagram":
+    try:
         parsed = urlsplit(value)
+    except ValueError:
+        return None
+    if service == "instagram":
         if parsed.scheme and parsed.hostname in {"www.instagram.com", "instagram.com"}:
             value = parsed.path.strip("/")
         value = value.removeprefix("@")
         if IG_USER.fullmatch(value):
             return value.casefold()
     else:
-        parsed = urlsplit(value)
         if parsed.scheme and parsed.hostname in {"www.youtube.com", "youtube.com", "m.youtube.com"}:
             segments = parsed.path.strip("/").split("/")
             value = segments[1] if len(segments) >= 2 and segments[0] == "channel" else segments[0]
@@ -38,15 +40,21 @@ def account(service: str, value: str) -> str | None:
     return None
 
 
-async def recent_instagram(downloader: Downloader, name: str) -> list[str]:
+async def recent_instagram(downloader: Downloader, name: str, kind: str = "posts") -> list[str]:
+    if kind == "all":
+        posts = await recent_instagram(downloader, name, "posts")
+        return posts + await recent_instagram(downloader, name, "stories")
+    stories = kind == "stories"
+
     async def scan(cookie: Path | None) -> list[str]:
-        cmd = [sys.executable, "-m", "gallery_dl", "--dump-json", "--range", "1-24",
+        cmd = [sys.executable, "-m", "gallery_dl", "--dump-json", "--range", "1-100" if stories else "1-24",
                "-o", "extractor.instagram.videos=true", "-o", "extractor.instagram.audio=false"]
         if proxy := downloader.config.proxy_for("instagram"):
             cmd += ["--proxy", proxy]
         if cookie:
             cmd += ["--cookies", str(cookie)]
-        cmd.append(f"https://www.instagram.com/{name}/posts")
+        cmd.append(f"https://www.instagram.com/stories/{name}/" if stories else
+                   f"https://www.instagram.com/{name}/posts")
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
                                                     stderr=asyncio.subprocess.PIPE)
         try:
@@ -76,7 +84,11 @@ async def recent_instagram(downloader: Downloader, name: str) -> list[str]:
             username = (info.get("user") or {}).get("username", "")
             if username and username.casefold() != name.casefold():
                 continue
-            if re.fullmatch(r"[A-Za-z0-9_-]{5,24}", shortcode):
+            if stories:
+                story_id = str(info.get("media_id", ""))
+                if re.fullmatch(r"[0-9]{1,24}", story_id):
+                    matches.setdefault(story_id, f"https://www.instagram.com/stories/{name}/{story_id}/")
+            elif re.fullmatch(r"[A-Za-z0-9_-]{5,24}", shortcode):
                 key = "reel" if info.get("product_type") == "clips" else "p"
                 matches.setdefault(shortcode, f"https://www.instagram.com/{key}/{shortcode}/")
         return list(matches.values())

@@ -38,7 +38,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/DenTeeR/Downloader-/main/ins
 |-------|-----|
 | `dlbot logs` | مشاهده لاگ زنده |
 | `dlbot restart` | ری‌استارت |
-| `dlbot update` | به‌روزرسانی ربات و ابزارهای دانلود (yt-dlp, gallery-dl) |
+| `dlbot update` | به‌روزرسانی و بررسی اجرای نسخهٔ تازه |
+| `dlbot rollback` | بازگشت به آخرین نسخهٔ نصب‌شده |
+| `dlbot backup` | تهیهٔ بکاپ امضاشدهٔ دیتابیس و کوکی‌ها |
 | `dlbot config` | ویرایش تنظیمات (.env) |
 | `dlbot status` / `start` / `stop` | وضعیت / روشن / خاموش |
 | `dlbot uninstall` | حذف کامل |
@@ -56,7 +58,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/DenTeeR/Downloader-/main/ins
 - 🔒 **عضویت اجباری** در یک یا چند کانال
 - 👨‍💻 **پنل ادمین**: آمار کاربران و دانلودها، ارسال همگانی، مسدود کردن کاربر
 - 🍪 **مدیریت کوکی از داخل ربات** + هشدار خودکار به ادمین وقتی کوکی منقضی شود
-- 🚦 صف دانلود، هر کاربر یک دانلود در لحظه
+- 🚦 صف SQLite با امکان ادامهٔ درخواست‌های منتظر پس از راه‌اندازی دوباره
 - 📦 فایل‌های تا **۲ گیگابایت** با سرور محلی Bot API
 - 🌐 پشتیبانی از پروکسی (HTTP / SOCKS5)
 

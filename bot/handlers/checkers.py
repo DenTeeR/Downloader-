@@ -30,7 +30,9 @@ router = Router(name="checkers")
 log = logging.getLogger(__name__)
 INTERVAL = 300
 LABELS = {"instagram": "اینستاگرام", "youtube": "یوتیوب"}
-TABS = {"videos", "shorts", "posts", "all"}
+TABS = {"youtube": {"videos", "shorts", "posts", "all"}, "instagram": {"posts", "stories", "all"}}
+manual_scans: dict[tuple[int, str, str], float] = {}
+KINDS = {"videos": "ویدیو", "shorts": "شورتس", "posts": "پست", "stories": "استوری", "all": "همه"}
 
 
 @dataclass
@@ -45,6 +47,7 @@ class Subscription:
     paused: int
     seen: str
     next_check: int
+    revision: int
 
 
 async def authorized(owner: int, chat: int, config: Config, db: Database, bot: Bot) -> bool:
@@ -86,29 +89,29 @@ async def manage(message: Message, command: CommandObject, config: Config, db: D
                                                  user.id, message.chat.id, message.message_thread_id or 0)
         lines = [design.text("check_help")]
         for sub in subscriptions:
-            rows.append([button(f"{LABELS[sub.service]} · {sub.account}", f"check|{sub.id}|info"),
+            rows.append([button(f"{sub.account} · {KINDS.get(sub.kind, KINDS['posts'])}", f"check|{sub.id}|info"),
                          button("▶️" if sub.paused else "⏸️", f"check|{sub.id}|pause"),
                          button("🗑 حذف", f"check|{sub.id}|delete", "danger")])
         await message.reply("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
         return
     name = account(service, params[0])
-    kind = params[1].lower() if len(params) == 2 and service == "youtube" else "videos"
-    if not name or kind not in TABS or len(params) > 2:
+    kind = params[1].lower() if len(params) == 2 else ("posts" if service == "instagram" else "videos")
+    if not name or kind not in TABS[service] or len(params) > 2:
         await message.reply(design.text("check_help"))
         return
     thread = message.message_thread_id or 0
     async with db.db.execute(
-        "SELECT COUNT(*) FROM subscriptions WHERE owner=? AND service=?", (user.id, service)
+        "SELECT COUNT(DISTINCT account) FROM subscriptions WHERE owner=? AND service=? AND account<>?",
+        (user.id, service, name)
     ) as cursor:
         total = (await cursor.fetchone())[0]
-    limit = 25 if await db.is_admin(user.id, config) else 3
-    if total >= limit:
+    if user.id not in config.admin_ids and total >= (25 if await db.is_admin(user.id, config) else 3):
         await message.reply(design.text("check_limit"))
         return
     await db.db.execute(
         "INSERT INTO subscriptions (owner,chat,thread,service,account,kind) VALUES (?,?,?,?,?,?) "
         "ON CONFLICT(owner,chat,thread,service,account) DO UPDATE SET "
-        "kind=excluded.kind, seen='', next_check=0, paused=0",
+        "kind=excluded.kind, seen='', next_check=0, paused=0, revision=revision+1",
         (user.id, message.chat.id, thread, service, name, kind),
     )
     await db.db.commit()
@@ -130,13 +133,36 @@ async def control(callback: CallbackQuery, bot: Bot, config: Config, db: Databas
         await callback.answer(design.text("yt_not_yours"), show_alert=True)
         return
     sub = matches[0]
+    if action == "now":
+        key, now = (sub.owner, sub.service, sub.account), time.monotonic()
+        if sub.paused or manual_scans.get(key, 0) > now:
+            await callback.answer("چکر متوقف است یا به‌تازگی بررسی شده است.", show_alert=True)
+            return
+        if len(manual_scans) >= 1024:
+            for item, expiration in list(manual_scans.items()):
+                if expiration <= now:
+                    del manual_scans[item]
+        manual_scans[key] = now + 60
+        await db.db.execute("UPDATE subscriptions SET next_check=0, revision=revision+1 WHERE id=?", (sub.id,))
+        await db.db.commit()
+        await callback.answer("بررسی به صف اضافه شد.")
+        return
     if action == "delete":
         await db.db.execute("DELETE FROM subscriptions WHERE id=?", (sub.id,))
     elif action == "pause":
-        await db.db.execute("UPDATE subscriptions SET paused=?, seen='', next_check=0 WHERE id=?",
+        await db.db.execute("UPDATE subscriptions SET paused=?, seen='', next_check=0, revision=revision+1 WHERE id=?",
                             (not sub.paused, sub.id))
+    elif action == "info":
+        await callback.answer()
+        await message.reply(
+            design.text("check_details", name=sub.account, kind=KINDS.get(sub.kind, KINDS["posts"])),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [button("🔎 بررسی الآن", f"check|{sub.id}|now")],
+            ]),
+        )
+        return
     else:
-        await callback.answer(sub.account, show_alert=True)
+        await callback.answer()
         return
     await db.db.commit()
     current = message.reply_markup
@@ -161,18 +187,25 @@ async def run_checkers(bot: Bot, config: Config, db: Database, design: Design, d
         active = await db.get_setting("feature:checkers") == "on"
         if not active:
             if enabled:
-                await db.db.execute("UPDATE subscriptions SET seen='', next_check=0")
+                await db.db.execute("UPDATE subscriptions SET seen='', next_check=0, revision=revision+1")
                 await db.db.commit()
             enabled = False
             await asyncio.sleep(10)
             continue
         enabled = True
         now = int(time.time())
+        saved_interval = await db.get_setting("checker:interval")
+        interval = int(saved_interval) * 60 if saved_interval and saved_interval.isdecimal() else INTERVAL
         recent_cache: dict[tuple[str, str, str], list[str]] = {}
         subs = await read_subscriptions(db, "paused=0 AND next_check<=? ORDER BY next_check LIMIT 8", now)
         for sub in subs:
-            await db.db.execute("UPDATE subscriptions SET next_check=? WHERE id=?", (now + INTERVAL, sub.id))
+            reserved = await db.db.execute(
+                "UPDATE subscriptions SET next_check=? WHERE id=? AND revision=? AND paused=0",
+                (now + interval, sub.id, sub.revision),
+            )
             await db.db.commit()
+            if not reserved.rowcount:
+                continue
             try:
                 if not await authorized(sub.owner, sub.chat, config, db, bot):
                     continue
@@ -182,24 +215,25 @@ async def run_checkers(bot: Bot, config: Config, db: Database, design: Design, d
                 key = (sub.service, sub.account, sub.kind)
                 if key not in recent_cache:
                     # Scans share the bounded preparation capacity with ordinary requests.
-                    async with downloader.semaphore:
+                    async with downloader.inspections:
                         recent_cache[key] = await (
-                            recent_instagram(downloader, sub.account) if sub.service == "instagram"
+                            recent_instagram(downloader, sub.account, "posts" if sub.kind == "videos" else sub.kind) if sub.service == "instagram"
                             else recent_youtube(downloader, sub.account, sub.kind)
                         )
                 recent = recent_cache[key]
                 previous = json.loads(sub.seen) if sub.seen else []
-                existing = await read_subscriptions(db, "id=? AND paused=0 AND seen=? AND kind=?",
-                                                    sub.id, sub.seen, sub.kind)
-                if not existing or await db.get_setting("feature:checkers") != "on":
+                if await db.get_setting("feature:checkers") != "on":
                     continue
                 seen = list(dict.fromkeys(recent + previous))[:250]
-                await db.db.execute("UPDATE subscriptions SET seen=? WHERE id=?", (json.dumps(seen), sub.id))
+                updated = await db.db.execute(
+                    "UPDATE subscriptions SET seen=? WHERE id=? AND paused=0 AND revision=?",
+                    (json.dumps(seen), sub.id, sub.revision),
+                )
                 await db.db.commit()
-                if sub.seen:
+                if updated.rowcount and sub.seen:
                     fresh = [link for link in recent if link not in previous][:5]
                     for link in reversed(fresh):
-                        if not await read_subscriptions(db, "id=? AND paused=0 AND kind=?", sub.id, sub.kind):
+                        if not await read_subscriptions(db, "id=? AND paused=0 AND revision=?", sub.id, sub.revision):
                             break
                         try:
                             await deliver_check(sub, link, bot, config, db, design, downloader, username)
@@ -230,7 +264,7 @@ async def deliver_check(sub: Subscription, url: str, bot: Bot, config: Config, d
                 return
             if "/shorts/" not in url:
                 await show_youtube_menu(message, bot, status, url, config, design, downloader,
-                                        owner=sub.owner, cookies_service="youtube_checker")
+                                        owner=sub.owner, cookies_service="youtube_checker", db=db)
                 return
             job = Job(Platform.YOUTUBE, url, cache_key(Platform.YOUTUBE, url, "v720"), height=720,
                       cookies_service="youtube_checker")

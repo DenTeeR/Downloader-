@@ -77,6 +77,8 @@ async def _run(*cmd: str, timeout: float = 120) -> tuple[int, bytes, bytes]:
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
         return -1, b"", b"timeout"
     return proc.returncode or 0, out, err
 
@@ -85,7 +87,7 @@ async def probe(path: Path) -> dict:
     """Width, height and duration of a media file via ffprobe."""
     code, out, _ = await _run(
         "ffprobe", "-v", "error", "-print_format", "json",
-        "-show_entries", "stream=codec_type,width,height:format=duration", str(path),
+        "-show_entries", "stream=codec_type,codec_name,pix_fmt,width,height:format=duration", str(path),
     )
     if code != 0:
         return {}
@@ -131,6 +133,33 @@ async def to_jpeg(path: Path) -> Path:
     return path
 
 
+async def telegram_video(path: Path, info: dict) -> Path:
+    """Remux compatible streams and convert only streams Telegram cannot play reliably."""
+    video = info.get("vcodec")
+    audio = info.get("acodec")
+    if not video:
+        return path
+    copy_video = video == "h264" and info.get("pixel_format") == "yuv420p"
+    copy_audio = audio in {None, "aac"}
+    if path.suffix.lower() == ".mp4" and copy_video and copy_audio:
+        return path
+    target = path.with_name(f"{path.stem}.telegram.mp4")
+    args = ["-c:v", "copy"] if copy_video else [
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "22",
+        "-threads", "2", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+    ]
+    code, _, _ = await _run(
+        "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(path),
+        "-map", "0:v:0", "-map", "0:a:0?", *args, "-c:a", "copy" if copy_audio else "aac",
+        "-movflags", "+faststart", str(target), timeout=600,
+    )
+    if code != 0 or not target.is_file() or not target.stat().st_size:
+        target.unlink(missing_ok=True)
+        return path
+    path.unlink(missing_ok=True)
+    return target
+
+
 async def finalize(files: list[MediaFile]) -> list[MediaFile]:
     """Fill in missing dimensions/durations and build Telegram thumbnails."""
     for index, media in enumerate(files):
@@ -141,10 +170,11 @@ async def finalize(files: list[MediaFile]) -> list[MediaFile]:
             continue
         if media.kind not in {"video", "audio"}:
             continue
-        if media.kind == "video" and not (media.width and media.duration):
+        if media.kind == "video":
             info = await probe(media.path)
-            media.width = media.width or info.get("width")
-            media.height = media.height or info.get("height")
+            media.path = await telegram_video(media.path, info)
+            media.width = info.get("width") or media.width
+            media.height = info.get("height") or media.height
             media.duration = media.duration or info.get("duration")
         elif media.kind == "audio" and not media.duration:
             media.duration = (await probe(media.path)).get("duration")

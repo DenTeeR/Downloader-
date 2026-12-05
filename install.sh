@@ -145,6 +145,7 @@ if [[ "$MODE" == docker ]]; then
             env_set TELEGRAM_API_ID "$API_ID"
             env_set TELEGRAM_API_HASH "$API_HASH"
             env_set BOT_API_SERVER "http://telegram-bot-api:8081"
+            env_set LOCAL_API_SHARED_FILES 1
             LOCAL_API=1
             # The bot must be logged out of the cloud Bot API before using a local server.
             curl -fsS -m 20 "$TELEGRAM_API/bot$TOKEN/logOut" >/dev/null 2>&1 || true
@@ -209,7 +210,7 @@ fi
 step "ساخت دستور مدیریت dlbot"
 cat > "$CLI" <<EOF
 #!/usr/bin/env bash
-# Manage the downloader bot: dlbot {start|stop|restart|status|logs|update|config|run|uninstall}
+# Manage the downloader bot: dlbot {start|stop|restart|status|logs|update|rollback|backup|config|run|uninstall}
 set -e
 cd "$INSTALL_DIR"
 source .install-mode
@@ -221,11 +222,7 @@ case "\${1:-help}" in
   restart) if [[ \$INSTALL_MODE == docker ]]; then dc restart bot; else systemctl restart $SERVICE; fi ;;
   status)  if [[ \$INSTALL_MODE == docker ]]; then dc ps; else systemctl status $SERVICE --no-pager; fi ;;
   logs)    if [[ \$INSTALL_MODE == docker ]]; then dc logs -f --tail 100 bot; else journalctl -u $SERVICE -f -n 100; fi ;;
-  update)
-    git pull --ff-only
-    if [[ \$INSTALL_MODE == docker ]]; then dc build --pull bot && dc up -d
-    else .venv/bin/pip install -q -U -r requirements.txt yt-dlp gallery-dl && systemctl restart $SERVICE; fi
-    echo "✔ ربات به‌روز شد." ;;
+  update|rollback|backup) exec /usr/bin/python3 "$INSTALL_DIR/bot/services/updates.py" "$INSTALL_DIR" --action "\$1" ;;
   config)  \${EDITOR:-nano} .env && "\$0" restart ;;
   run)     exec .venv/bin/python -m bot ;;
   uninstall)
@@ -235,7 +232,7 @@ case "\${1:-help}" in
     systemctl disable --now $SERVICE-updater.timer 2>/dev/null || true
     rm -f /etc/systemd/system/$SERVICE-updater.{timer,service}
     cd / && rm -rf "$INSTALL_DIR" "$CLI" && echo "✔ حذف شد." ;;
-  *) echo "dlbot {start|stop|restart|status|logs|update|config|run|uninstall}" ;;
+  *) echo "dlbot {start|stop|restart|status|logs|update|rollback|backup|config|run|uninstall}" ;;
 esac
 EOF
 chmod +x "$CLI"

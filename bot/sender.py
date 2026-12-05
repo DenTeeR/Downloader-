@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Callable, TypeVar
 
 from aiogram import Bot
@@ -29,16 +30,26 @@ class Outgoing:
     height: int | None = None
     thumbnail: InputFile | None = None
     spoiler: bool = False
+    cover: InputFile | None = None
 
 
-def from_files(files: list[MediaFile]) -> list[Outgoing]:
+def from_files(files: list[MediaFile], *, shared_root: Path | None = None, video_cover: bool = False) -> list[Outgoing]:
+    root = shared_root.resolve() if shared_root else None
+
+    def media(path: Path) -> InputFile | str:
+        resolved = path.resolve()
+        if root and resolved.is_relative_to(root) and resolved.is_file():
+            return resolved.as_uri()
+        return FSInputFile(path, filename=path.name)
+
     return [
         Outgoing(
             kind=f.kind,
-            media=FSInputFile(f.path, filename=f.path.name),
+            media=media(f.path),
             title=f.title, performer=f.performer, duration=f.duration,
             width=f.width, height=f.height,
             thumbnail=FSInputFile(f.thumbnail) if f.thumbnail else None,
+            cover=FSInputFile(f.thumbnail) if video_cover and f.kind == "video" and f.thumbnail else None,
         )
         for f in files
     ]
@@ -73,6 +84,8 @@ async def _retry(call: Callable[[], Awaitable[T]]) -> T:
         try:
             return await call()
         except TelegramRetryAfter as exc:
+            if exc.retry_after > 90:
+                raise
             await asyncio.sleep(exc.retry_after + 1)
     return await call()
 
@@ -131,7 +144,7 @@ async def send_single(bot: Bot, chat_id: int, item: Outgoing, caption: str,
                               "reply_markup": keyboard, "message_thread_id": thread_id}
     if item.kind == "video":
         return await bot.send_video(
-            chat_id, video=item.media, thumbnail=item.thumbnail, width=item.width,
+            chat_id, video=item.media, thumbnail=item.thumbnail, cover=item.cover, width=item.width,
             height=item.height, duration=item.duration, supports_streaming=True,
             has_spoiler=item.spoiler or None, **common,
         )

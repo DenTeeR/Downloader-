@@ -33,8 +33,11 @@ _SPECS = [
     ),
     KeyboardSpec(
         "help", "دکمه‌های صفحه راهنما", screen="help",
-        buttons={"back": ButtonSpec("back", "بازگشت", "🔙 بازگشت")},
-        layout=(("back",),),
+        buttons={
+            "back": ButtonSpec("back", "بازگشت", "🔙 بازگشت"),
+            "add_group": ButtonSpec("add_group", "افزودن به گروه", "➕ افزودن ربات به گروه"),
+        },
+        layout=(("add_group",), ("back",)),
     ),
     KeyboardSpec(
         "join", "دکمه‌های عضویت اجباری", screen="join_required",
@@ -98,6 +101,7 @@ KEYBOARDS["music"] = KeyboardSpec(
         "zip": ButtonSpec("zip", "ارسال ZIP", "🗜 ZIP", "success"),
         "select": ButtonSpec("select", "انتخاب آهنگ‌ها", "☑️ انتخاب", "primary"),
         "cancel": ButtonSpec("cancel", "لغو انتخاب", "❌ لغو انتخاب"),
+        "radio": ButtonSpec("radio", "پخش در رادیو", "▶️ پخش در رادیو"),
         "stop": ButtonSpec("stop", "توقف دریافت", "⏹ توقف", "danger"),
         "continue": ButtonSpec("continue", "ادامهٔ دریافت", "▶️ ادامه ({count})", "success",
                                placeholders=("count",)),
@@ -105,7 +109,7 @@ KEYBOARDS["music"] = KeyboardSpec(
                            placeholders=("count",)),
     },
     layout=(("items",), ("previous", "next"), ("all", "zip", "select"),
-            ("send", "cancel"), ("stop", "continue"), ("back", "close")),
+            ("send", "cancel"), ("radio",), ("stop", "continue"), ("back", "close")),
     multi=("items",), sample={"items": {"name": "آهنگ"}, "send": {"count": "۲"}, "continue": {"count": "۲"}},
 )
 
